@@ -25,27 +25,28 @@ Record the wheel's SHA-256 and verify it when restoring the dependency. The
 release source is identified by the `v0.1.0a10` Git tag. Normal host builds can
 reuse the installed files without contacting PyPI or rebuilding the library.
 
-To build from a checkout or unpacked source distribution, use CPython 3.14 on a
+The current checkout also supports local CPython 3.15 builds. To build from this
+checkout, use CPython 3.14 or 3.15 on a
 Mac with full Xcode, the Metal toolchain and an iPhoneOS Python.framework that
-includes its matching headers:
+includes headers for the same Python major/minor version. For example, with 3.15:
 
 ```sh
-python3.14 -m pip install build
-python3.14 tools/build_ios_wheel.py \
+python3.15 -m pip install build
+python3.15 tools/build_ios_wheel.py \
   --python-framework /path/to/Python.xcframework/ios-arm64/Python.framework
 ```
 
 For an arm64 simulator wheel, add `--target iphonesimulator` and supply the
 simulator Python.framework, such as
 `Python.xcframework/ios-arm64_x86_64-simulator/Python.framework`. The builder
-rejects a framework for the wrong platform before compiling. Device and simulator
-objects use separate build directories.
+rejects a framework for the wrong platform or Python version before compiling.
+Device, simulator and Python ABI variants use separate build directories.
 
 This creates a normal wheel in `dist/` containing seven extensions, all Python
 wrappers, scene's precompiled Metal library, distribution metadata, licenses and
 the SDK privacy manifest. Box2D is compiled into the physics extension. The build
 does not include the macOS launcher or invoke a simulator. It does not require a
-Pythona checkout; any matching CPython 3.14 framework can be supplied.
+Pythona checkout; any matching CPython 3.14 or 3.15 framework can be supplied.
 
 ## Install and package
 
@@ -60,7 +61,9 @@ python3.14 -m pip install --no-deps --no-compile --only-binary=:all: \
   wheels/cocoa_py-0.1.0a10-cp314-cp314-ios_17_0_arm64_iphoneos.whl
 ```
 
-For a simulator build, use `--platform ios_17_0_arm64_iphonesimulator` and the
+For a locally built cp315 wheel, change the interpreter, `--python-version`,
+`--abi`, and wheel filename above to 3.15/cp315. For a simulator build, use
+`--platform ios_17_0_arm64_iphonesimulator` and the
 corresponding wheel filename instead. Prepare the host package directory for
 exactly one platform before converting extensions into frameworks.
 

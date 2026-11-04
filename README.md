@@ -29,10 +29,14 @@ It provides Apple Silicon macOS, arm64 iPhoneOS, and arm64 iOS Simulator wheels 
 [PyPI](https://pypi.org/project/cocoa-py/0.1.0a10/), plus a source distribution.
 The earlier **0.1.0a1** preview contained only Core ML.
 
-The current source targets **macOS 14+**, **iOS 17+**, and standard **CPython 3.14
+The current source targets **macOS 14+**, **iOS 17+**, and standard **CPython 3.14 or 3.15
 with the GIL**. macOS wheels are built with Apple's SDK; iOS hosts install a
 matching device or simulator wheel before packaging their application. Native macOS motion sensors are not
 available and are reported as unsupported.
+
+Published 0.1.0a10 wheels target CPython 3.14. CPython 3.15 support is currently
+available in this checkout through local source builds. Each Python minor
+version uses its own native wheel; these are not `abi3` wheels.
 
 On an Apple Silicon Mac, install the wheel in a CPython 3.14 environment:
 
@@ -129,24 +133,26 @@ or sharing personal data. `COCOA_PY_NETWORK_TESTS=1` additionally exercises Appl
 geocoder with a public address. Permission prompts, recording, phone sensors,
 Photos selection and hardware routing are separate device checks.
 
-To produce an iOS wheel with a CPython 3.14 framework for arm64 devices:
+To produce an iOS wheel with a CPython 3.15 framework for arm64 devices:
 
 ```sh
-python3.14 tools/build_ios_wheel.py --python-framework /path/to/ios-arm64/Python.framework
-COCOA_PY_IOS_WHEEL=dist/cocoa_py-0.1.0a10-cp314-cp314-ios_17_0_arm64_iphoneos.whl \
-  python3.14 -m unittest discover -s tests -p test_ios_wheel.py -v
+python3.15 tools/build_ios_wheel.py --python-framework /path/to/ios-arm64/Python.framework
+COCOA_PY_IOS_WHEEL=dist/cocoa_py-0.1.0a10-cp315-cp315-ios_17_0_arm64_iphoneos.whl \
+  python3.15 -m unittest discover -s tests -p test_ios_wheel.py -v
 ```
 
 For Apple Silicon simulators, supply the simulator framework and target:
 
 ```sh
-python3.14 tools/build_ios_wheel.py --target iphonesimulator \
+python3.15 tools/build_ios_wheel.py --target iphonesimulator \
   --python-framework /path/to/ios-arm64_x86_64-simulator/Python.framework
-COCOA_PY_IOS_WHEEL=dist/cocoa_py-0.1.0a10-cp314-cp314-ios_17_0_arm64_iphonesimulator.whl \
-  python3.14 -m unittest discover -s tests -p test_ios_wheel.py -v
+COCOA_PY_IOS_WHEEL=dist/cocoa_py-0.1.0a10-cp315-cp315-ios_17_0_arm64_iphonesimulator.whl \
+  python3.15 -m unittest discover -s tests -p test_ios_wheel.py -v
 ```
 
-Both targets compile all seven extensions and the matching scene shader library.
+Use Python 3.14 and a matching framework to build cp314 wheels instead. The
+builder rejects mismatched Python versions and keeps build directories separate
+by platform and Python ABI. Both targets compile all seven extensions and the matching scene shader library.
 The build command does not launch Simulator. The iOS wheel excludes the macOS launcher. Published
 versions correspond to Git tags such as `v0.1.0a10`; hosts should pin the release
 version and record the downloaded wheel's SHA-256.

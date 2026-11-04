@@ -44,13 +44,14 @@ descriptions. A `Python.app` identity alone does not guarantee those declaration
 ## Validation
 
 For native code or packaging changes, use a virtual environment with standard
-CPython 3.14 on macOS and Apple's command-line tools and SDK:
+CPython 3.14 or 3.15 on macOS and Apple's command-line tools and SDK. Use the
+interpreter version being targeted (the commands below use 3.15):
 
 ```sh
-python3.14 -m pip install build
-MACOSX_DEPLOYMENT_TARGET=14.0 python3.14 -m build
-python3.14 -m pip install --force-reinstall '.[coreml,images]'
-python3.14 -m unittest discover -s tests -v
+python3.15 -m pip install build
+MACOSX_DEPLOYMENT_TARGET=14.0 python3.15 -m build
+python3.15 -m pip install --force-reinstall '.[coreml,images]'
+python3.15 -m unittest discover -s tests -v
 ```
 
 Tests exercise real Core ML inference, offline audio, Box2D and native system
@@ -65,4 +66,6 @@ For iOS packaging, build with `tools/build_ios_wheel.py` and validate the result
 using `tests/test_ios_wheel.py` with `COCOA_PY_IOS_WHEEL` set to its path. Check
 the native platform, architecture, Python linkage, resources and RECORD hashes.
 Use `--target iphonesimulator` for arm64 simulator wheels. Keep native and shader
-targets aligned and use separate build directories for the two iOS platforms.
+targets aligned and use separate build directories for the two iOS platforms
+and CPython versions. The host interpreter and target framework must have the
+same major/minor version; these wheels use the full CPython ABI, not `abi3`.

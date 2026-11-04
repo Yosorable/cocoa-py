@@ -19,6 +19,7 @@ validate_python_framework = runpy.run_path("tools/build_ios_wheel.py")["validate
 ios_framework = os.environ.get("COCOA_PY_IOS_FRAMEWORK")
 is_ios = bool(ios_framework)
 ios_target = os.environ.get("COCOA_PY_IOS_TARGET", "iphoneos")
+python_abi = f"{sys.version_info.major}{sys.version_info.minor}"
 if is_ios and ios_target not in {"iphoneos", "iphonesimulator"}:
     raise RuntimeError("COCOA_PY_IOS_TARGET must be iphoneos or iphonesimulator.")
 target_suffix = "-simulator" if ios_target == "iphonesimulator" else ""
@@ -41,12 +42,12 @@ else:
 class AppleBuildExt(build_ext):
     def get_ext_filename(self, name):
         if is_ios:
-            return name.replace(".", os.sep) + f".cpython-314-{ios_target}.so"
+            return name.replace(".", os.sep) + f".cpython-{python_abi}-{ios_target}.so"
         return super().get_ext_filename(name)
 
     def build_extensions(self):
-        if sys.platform != "darwin" or sys.version_info[:2] != (3, 14):
-            raise RuntimeError("Build with CPython 3.14 on macOS and Apple's SDK.")
+        if sys.platform != "darwin" or sys.version_info[:2] not in {(3, 14), (3, 15)}:
+            raise RuntimeError("Build with CPython 3.14 or 3.15 on macOS and Apple's SDK.")
         if sysconfig.get_config_var("Py_GIL_DISABLED"):
             raise RuntimeError("A standard CPython build with the GIL is required.")
         import numpy
@@ -57,13 +58,6 @@ class AppleBuildExt(build_ext):
         if is_ios:
             framework = validate_python_framework(Path(ios_framework), ios_target)
             headers = framework / "Headers"
-            version = (headers / "patchlevel.h").read_text()
-            config = (headers / "pyconfig.h").read_text()
-            if not (re.search(r"#define\s+PY_MAJOR_VERSION\s+3\b", version)
-                    and re.search(r"#define\s+PY_MINOR_VERSION\s+14\b", version)):
-                raise RuntimeError("The iOS Python.framework must provide CPython 3.14 headers.")
-            if re.search(r"^#define\s+Py_GIL_DISABLED\s+1\b", config, re.MULTILINE):
-                raise RuntimeError("Free-threaded iOS Python frameworks are not supported.")
             sdk = subprocess.check_output(["xcrun", "--sdk", ios_target, "--show-sdk-path"], text=True).strip()
             target_flags = ["-target", "arm64-apple-ios17.0" + target_suffix, "-isysroot", sdk]
             # Replace host Python includes and macOS compiler/linker flags.
@@ -172,5 +166,5 @@ setup(
     ],
     cmdclass={"build_ext": AppleBuildExt},
     options={"bdist_wheel": {"plat_name": wheel_platform},
-             "build": {"build_base": f"build/{ios_target}-arm64" if is_ios else "build/macos"}},
+             "build": {"build_base": f"build/{ios_target}-arm64-cp{python_abi}" if is_ios else f"build/macos-cp{python_abi}"}},
 )

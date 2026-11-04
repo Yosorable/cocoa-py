@@ -20,8 +20,9 @@ def _python_library():
                   (sysconfig.get_config_var("LDLIBRARY") or "")]
     framework = sysconfig.get_config_var("PYTHONFRAMEWORK")
     if framework:
+        version = f"{sys.version_info.major}.{sys.version_info.minor}"
         candidates.insert(0, Path(sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX")) /
-                          f"{framework}.framework" / "Versions" / "3.14" / framework)
+                          f"{framework}.framework" / "Versions" / version / framework)
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate.resolve())

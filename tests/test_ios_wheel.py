@@ -28,6 +28,11 @@ class IOSBuildInputTests(unittest.TestCase):
                 headers = framework / "Headers"
                 headers.mkdir(parents=True)
                 (headers / "Python.h").touch()
+                (headers / "patchlevel.h").write_text(
+                    f"#define PY_MAJOR_VERSION {sys.version_info.major}\n"
+                    f"#define PY_MINOR_VERSION {sys.version_info.minor}\n"
+                )
+                (headers / "pyconfig.h").write_text("/* Standard CPython with the GIL. */\n")
                 subprocess.run([
                     "xcrun", "--sdk", target, "clang", "-target", "arm64-apple-ios17.0" + suffix,
                     "-dynamiclib", "-x", "c", "-", "-o", str(framework / "Python"),
@@ -37,6 +42,27 @@ class IOSBuildInputTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must target"):
                     validate_python_framework(framework, other)
 
+    def test_mismatched_python_headers_and_free_threaded_frameworks_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            framework = Path(temporary) / "Python.framework"
+            headers = framework / "Headers"
+            headers.mkdir(parents=True)
+            (headers / "Python.h").touch()
+            (framework / "Python").touch()
+            other_minor = 14 if sys.version_info.minor == 15 else 15
+            (headers / "patchlevel.h").write_text(
+                f"#define PY_MAJOR_VERSION 3\n#define PY_MINOR_VERSION {other_minor}\n"
+            )
+            (headers / "pyconfig.h").write_text("")
+            with self.assertRaisesRegex(ValueError, "must match the build interpreter"):
+                validate_python_framework(framework, "iphoneos")
+            (headers / "patchlevel.h").write_text(
+                f"#define PY_MAJOR_VERSION 3\n#define PY_MINOR_VERSION {sys.version_info.minor}\n"
+            )
+            (headers / "pyconfig.h").write_text("#define Py_GIL_DISABLED 1\n")
+            with self.assertRaisesRegex(ValueError, "Free-threaded"):
+                validate_python_framework(framework, "iphoneos")
+
 
 @unittest.skipUnless(os.environ.get("COCOA_PY_IOS_WHEEL"), "Set COCOA_PY_IOS_WHEEL to validate an iOS artifact.")
 class IOSWheelTests(unittest.TestCase):
@@ -44,13 +70,14 @@ class IOSWheelTests(unittest.TestCase):
         filename = Path(os.environ["COCOA_PY_IOS_WHEEL"]).name
         self.target = "iphonesimulator" if filename.endswith("_iphonesimulator.whl") else "iphoneos"
         self.platform = "IOSSIMULATOR" if self.target == "iphonesimulator" else "IOS"
+        self.python_abi = f"{sys.version_info.major}{sys.version_info.minor}"
 
     def test_tag_resources_metadata_and_record_hashes(self):
         with zipfile.ZipFile(os.environ["COCOA_PY_IOS_WHEEL"]) as wheel:
             names = set(wheel.namelist())
             metadata = next(name.rsplit("/", 1)[0] for name in names if name.endswith(".dist-info/WHEEL"))
             info = Parser().parsestr(wheel.read(metadata + "/WHEEL").decode())
-            self.assertEqual(info.get_all("Tag"), [f"cp314-cp314-ios_17_0_arm64_{self.target}"])
+            self.assertEqual(info.get_all("Tag"), [f"cp{self.python_abi}-cp{self.python_abi}-ios_17_0_arm64_{self.target}"])
             self.assertEqual(info["Root-Is-Purelib"], "false")
             self.assertNotIn(metadata + "/entry_points.txt", names)
             self.assertNotIn("cocoa_run.py", names)
@@ -87,7 +114,7 @@ class IOSWheelTests(unittest.TestCase):
             self.assertEqual(len(binaries), 7)
             for name in binaries:
                 with self.subTest(module=name):
-                    self.assertTrue(name.endswith(f".cpython-314-{self.target}.so"))
+                    self.assertTrue(name.endswith(f".cpython-{self.python_abi}-{self.target}.so"))
                     binary = Path(temporary) / name
                     binary.parent.mkdir(parents=True, exist_ok=True)
                     binary.write_bytes(wheel.read(name))

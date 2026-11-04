@@ -8,7 +8,7 @@ version = "0.1.0a10"
 dynamic = ["scripts"]
 description = "Native Apple platform modules for Python"
 readme = "README.md"
-requires-python = ">=3.14,<3.15"
+requires-python = ">=3.14,<3.16"
 license = "MIT"
 license-files = ["LICENSE", "native/physics/box2d/LICENSE"]
 authors = [{name = "Yosorable"}]
@@ -20,6 +20,7 @@ classifiers = [
     "Operating System :: iOS",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Objective C",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",

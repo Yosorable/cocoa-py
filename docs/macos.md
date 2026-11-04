@@ -1,6 +1,7 @@
 # Running on macOS
 
-Use standard CPython 3.14 with the GIL on macOS 14 or later. The native extension
+Use standard CPython 3.14 or 3.15 with the GIL on macOS 14 or later. Published
+0.1.0a10 wheels target 3.14; use a local source build for 3.15. The native extension
 and Python interpreter must have matching architectures. Apple Silicon is tested;
 universal2/x86_64 source builds require matching Python and NumPy installations
 and have not been validated on Intel hardware.
