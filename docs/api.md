@@ -196,6 +196,8 @@ exposed by this preview.
 return typed records containing copied temporary paths and media metadata.
 Cancellation returns the wrapper's empty result rather than selecting a file.
 Picker calls accept `timeout=300` and cancel pending selection when it expires.
+On iOS, dismissal during presentation also completes cancellation. After a
+selection, the UI can disappear while the selected files continue loading.
 Saving uses `save_image` and `save_video` and returns a typed success record.
 
 Save operations request add permission when needed. Picking selected files does

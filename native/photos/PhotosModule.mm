@@ -5,6 +5,7 @@
 #import <PhotosUI/PhotosUI.h>
 #include "../common/CocoaPlatform.h"
 #import <ImageIO/ImageIO.h>
+#import <objc/runtime.h>
 #include <memory>
 #include <cmath>
 #if COCOA_PY_UIKIT
@@ -25,10 +26,31 @@ typedef void (^CocoaPyPhotoPickCompletion)(NSArray<NSDictionary *> *results, NSS
 @property(nonatomic, weak) PHPickerViewController *picker;
 - (void)cancel;
 - (void)dismissPicker;
+- (void)pickerDidDisappear;
 - (instancetype)initWithAllowImages:(BOOL)allowImages
                         allowVideos:(BOOL)allowVideos
                          completion:(CocoaPyPhotoPickCompletion)completion;
 @end
+
+// A picker can be removed during presentation without either delegate callback.
+// Observe its lifetime without subclassing PHPickerViewController or retaining
+// it past dismissal. Selection may still be loading after the UI disappears.
+@interface CocoaPyPhotoPickerLifetime : NSObject
+@property(nonatomic, weak) CocoaPyPhotoPickerDelegate *delegate;
+@end
+@implementation CocoaPyPhotoPickerLifetime
+- (void)dealloc {
+    CocoaPyPhotoPickerDelegate *delegate = _delegate;
+    if (delegate) dispatch_async(dispatch_get_main_queue(), ^{ [delegate pickerDidDisappear]; });
+}
+@end
+static char CocoaPyPhotoPickerLifetimeKey;
+
+static void CocoaPyObservePhotoPicker(PHPickerViewController *picker, CocoaPyPhotoPickerDelegate *delegate) {
+    CocoaPyPhotoPickerLifetime *lifetime = [CocoaPyPhotoPickerLifetime new];
+    lifetime.delegate = delegate;
+    objc_setAssociatedObject(picker, &CocoaPyPhotoPickerLifetimeKey, lifetime, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
 
 static NSString *CocoaPySanitizedBaseName(NSString *candidate, NSString *fallback) {
     NSString *base = candidate.length > 0 ? candidate : fallback;
@@ -100,6 +122,7 @@ static NSURL *CocoaPyCopyToTempURL(NSItemProvider *provider, NSURL *srcURL, NSSt
 }
 
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    if (_didFinishPicking) return;
     _didFinishPicking = YES;
     [self dismissPicker];
     if (results.count == 0) {
@@ -243,9 +266,14 @@ static NSURL *CocoaPyCopyToTempURL(NSItemProvider *provider, NSURL *srcURL, NSSt
     [self dismissPicker];
     [self finishWithResults:nil errorMessage:nil cancelled:YES];
 }
+- (void)pickerDidDisappear {
+    if (_didFinishPicking) return;
+    _didFinishPicking = YES;
+    [self finishWithResults:nil errorMessage:nil cancelled:YES];
+}
 #if COCOA_PY_UIKIT
 - (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
-    if (!_didFinishPicking) [self finishWithResults:nil errorMessage:nil cancelled:YES];
+    [self pickerDidDisappear];
 }
 #else
 - (BOOL)windowShouldClose:(NSWindow *)sender { [self cancel]; return NO; }
@@ -473,22 +501,17 @@ static PyObject *py_photos_pick_media(PyObject *self, PyObject *args, PyObject *
         weakDelegate = delegate;
         delegate.picker = picker;
         picker.delegate = delegate;
-#if COCOA_PY_UIKIT
-        picker.presentationController.delegate = delegate;
-#endif
+        CocoaPyObservePhotoPicker(picker, delegate);
         @synchronized (activeDelegates()) {
             [activeDelegates() addObject:delegate];
         }
 #if COCOA_PY_UIKIT
         if (top.isBeingDismissed || top.isBeingPresented || top.view.window == nil) {
-            @synchronized (activeDelegates()) {
-                [activeDelegates() removeObject:delegate];
-            }
-            errorMessage = @"Photo picker cannot be presented right now. Please try again.";
-            dispatch_semaphore_signal(sema);
+            [delegate finishWithResults:nil errorMessage:@"Photo picker cannot be presented right now. Please try again." cancelled:NO];
             return;
         }
         [top presentViewController:picker animated:YES completion:nil];
+        picker.presentationController.delegate = delegate;
 #else
         NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 860, 620)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
@@ -502,13 +525,15 @@ static PyObject *py_photos_pick_media(PyObject *self, PyObject *args, PyObject *
         [window makeKeyAndOrderFront:nil];
 #endif
         } @catch (NSException *exception) {
-            errorMessage = exception.reason ?: @"Cannot open the photo picker.";
+            NSString *message = exception.reason ?: @"Cannot open the photo picker.";
             CocoaPyPhotoPickerDelegate *failed = weakDelegate;
             if (failed) {
                 [failed dismissPicker];
-                @synchronized (activeDelegates()) { [activeDelegates() removeObject:failed]; }
+                [failed finishWithResults:nil errorMessage:message cancelled:NO];
+            } else {
+                errorMessage = message;
+                dispatch_semaphore_signal(sema);
             }
-            dispatch_semaphore_signal(sema);
         }
     });
 
