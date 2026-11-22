@@ -23,6 +23,7 @@
 #include <cmath>
 #include <limits>
 #include <utility>
+#include <optional>
 #include <thread>
 #include <array>
 
@@ -177,6 +178,104 @@ struct OutputRecord {
 static std::unordered_map<long long, std::shared_ptr<OutputRecord>> gOutputs;
 static void closeOutput(const std::shared_ptr<OutputRecord> &rec);
 
+// An explicit playback or recording request can wake the engine again.
+// A configuration notification alone must not reopen idle microphone I/O.
+static bool gStoppedAfterCapture = false;
+
+#if COCOA_PY_AUDIO_SESSION
+struct SessionSettings {
+    AVAudioSessionCategory category;
+    AVAudioSessionMode mode;
+    AVAudioSessionCategoryOptions options;
+
+    explicit SessionSettings(AVAudioSession *session)
+        : category(session.category), mode(session.mode), options(session.categoryOptions) {}
+
+    bool matches(AVAudioSession *session) const {
+        return [category isEqualToString:session.category] && [mode isEqualToString:session.mode]
+            && options == session.categoryOptions;
+    }
+};
+
+// A single recorder can temporarily change the category. Only a failed
+// restoration needs to be retried when playback resumes.
+struct CaptureCategoryChange {
+    SessionSettings previous, applied;
+    bool restoreFailed = false;
+};
+static std::optional<CaptureCategoryChange> gCaptureCategory;
+
+static SessionSettings playbackSettings(AVAudioSession *session) {
+    SessionSettings settings(session);
+    // Keep the module's mixable playback default when its first use is recording.
+    if (!gEngineReady && [settings.category isEqualToString:AVAudioSessionCategorySoloAmbient]
+        && [settings.mode isEqualToString:AVAudioSessionModeDefault] && !settings.options) {
+        settings.category = AVAudioSessionCategoryPlayback;
+        settings.options = AVAudioSessionCategoryOptionMixWithOthers;
+    }
+    return settings;
+}
+
+static NSString *restoreCaptureCategory(AVAudioSession *session) {
+    if (!gCaptureCategory) return nil;
+    if (gCaptureCategory->applied.matches(session)) {
+        const auto &previous = gCaptureCategory->previous;
+        NSError *error = nil;
+        if (![session setCategory:previous.category mode:previous.mode options:previous.options error:&error]) {
+            gCaptureCategory->restoreFailed = true;
+            return error.localizedDescription ?: @"Cannot restore the audio session category.";
+        }
+    }
+    gCaptureCategory.reset();
+    return nil;
+}
+
+static NSString *activateCaptureSession(AVAudioSession *session) {
+    NSError *error = nil;
+    if (gCaptureCategory) {
+        if (gCaptureCategory->applied.matches(session)) gCaptureCategory->restoreFailed = false;
+        else gCaptureCategory.reset();
+    }
+    if (![session.category isEqualToString:AVAudioSessionCategoryPlayAndRecord]
+        && ![session.category isEqualToString:AVAudioSessionCategoryMultiRoute]) {
+        SessionSettings previous = playbackSettings(session);
+        if (![session setCategory:AVAudioSessionCategoryPlayAndRecord mode:AVAudioSessionModeDefault
+                          options:(AVAudioSessionCategoryOptionMixWithOthers | AVAudioSessionCategoryOptionDefaultToSpeaker)
+                            error:&error])
+            return error.localizedDescription ?: @"Cannot configure the microphone audio session.";
+        gCaptureCategory = CaptureCategoryChange{previous, SessionSettings(session)};
+    }
+    if (![session setActive:YES error:&error])
+        return error.localizedDescription ?: @"Cannot activate the microphone audio session.";
+    return nil;
+}
+
+static NSString *activatePlaybackSession() {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    if (gCaptureCategory && gCaptureCategory->restoreFailed) {
+        NSString *failure = restoreCaptureCategory(session);
+        if (failure) return failure;
+    }
+    NSError *error = nil;
+    if (!gEngineReady) {
+        const auto settings = playbackSettings(session);
+        if (!settings.matches(session) && ![session setCategory:settings.category mode:settings.mode options:settings.options error:&error])
+            return error.localizedDescription ?: @"Cannot configure the playback audio session.";
+    }
+    if (![session setActive:YES error:&error])
+        return error.localizedDescription ?: @"Cannot activate the audio session.";
+    return nil;
+}
+#endif
+
+static bool playbackNeedsEngine() {
+    return std::any_of(gChannels.begin(), gChannels.end(), [](const auto &entry) {
+        return !entry.second.completed && !entry.second.paused;
+    }) || std::any_of(gOutputs.begin(), gOutputs.end(), [](const auto &entry) {
+        return !entry.second->state->paused;
+    });
+}
+
 struct RecorderStartGuard {
     long long handle;
     ~RecorderStartGuard() {
@@ -197,18 +296,14 @@ static void ensureLoadQueue() {
     if (!gLoadQueue) gLoadQueue = dispatch_queue_create("org.cocoa-py.audio.load", DISPATCH_QUEUE_SERIAL);
 }
 
-static BOOL ensureEngine(void) {
+static BOOL ensureEngine(bool forRecording = false) {
     if (gEngineReady) return YES;
 
     @autoreleasepool {
         /* Configure audio session */
         NSError *err = nil;
 #if COCOA_PY_AUDIO_SESSION
-        AVAudioSession *session = [AVAudioSession sharedInstance];
-        [session setCategory:AVAudioSessionCategoryPlayback
-                 withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                       error:&err];
-        [session setActive:YES error:&err];
+        if (!forRecording && activatePlaybackSession()) return NO;
 #endif
 
         gEngine = [[AVAudioEngine alloc] init];
@@ -256,7 +351,7 @@ static BOOL ensureEngine(void) {
         [gEngine connect:gDelay      to:gDistortion format:outFmt];
         [gEngine connect:gDistortion to:gReverb     format:outFmt];
         [gEngine connect:gReverb     to:[gEngine outputNode] format:outFmt];
-        if (![gEngine startAndReturnError:&err]) {
+        if (!forRecording && ![gEngine startAndReturnError:&err]) {
             NSLog(@"[audio] engine restart after effects wiring failed: %@", err);
             return NO;
         }
@@ -346,11 +441,12 @@ static NSString *restartAudioEngine() {
     @try {
         NSError *error = nil;
 #if COCOA_PY_AUDIO_SESSION
-        if (![[AVAudioSession sharedInstance] setActive:YES error:&error])
-            return error.localizedDescription ?: @"Cannot activate the audio session.";
+        NSString *failure = activatePlaybackSession();
+        if (failure) return failure;
 #endif
         if (![gEngine startAndReturnError:&error])
             return error.localizedDescription ?: @"Cannot resume the audio engine.";
+        gStoppedAfterCapture = false;
     } @catch (NSException *exception) {
         return exception.reason ?: @"Cannot resume the audio engine.";
     }
@@ -397,6 +493,14 @@ static void resumePendingChannels() {
 }
 
 #include "AudioEvents.h"
+
+#if COCOA_PY_AUDIO_SESSION
+static bool finishCaptureSession() {
+    NSString *failure = restoreCaptureCategory([AVAudioSession sharedInstance]);
+    if (failure) pushAudioEvent(AudioEventKind::EngineError, 0, "", failure);
+    return failure == nil;
+}
+#endif
 
 /* Reschedule a channel's buffer from the given position (seconds).
    Assumes player is stopped and ch->generation is already incremented.
@@ -710,6 +814,25 @@ static void restoreChannelAfterEngineStop(ChannelRecord *ch) {
     if (rescheduleFromPosition(ch, ch->pausedPosition)
         && !ch->paused && gEngine.isRunning)
         ch->error = startChannelPlayback(ch);
+}
+
+static NSString *restoreChannelsAfterEngineStop(std::vector<long long> &channels) {
+    NSString *error = nil;
+    for (long long handle : channels) {
+        auto ch = channelRecord(handle);
+        if (!ch || ch->completed) continue;
+        @try {
+            restoreChannelAfterEngineStop(ch);
+        } @catch (NSException *exception) {
+            ch->error = exception.reason ?: @"Cannot restore playback after recording.";
+        }
+        if (ch->error) {
+            if (!error) error = ch->error;
+            completeChannel(handle);
+        }
+    }
+    channels.clear();
+    return error;
 }
 
 /* Rebuild a channel's audio chain after adding an effect node.
@@ -1993,11 +2116,6 @@ static PyObject *audio_recorder_start(PyObject *self, PyObject *args, PyObject *
         return nullptr;
     }
 
-    if (!ensureEngine()) {
-        PyErr_SetString(PyExc_RuntimeError, "Audio engine unavailable.");
-        return nullptr;
-    }
-
     /* Reserve the input bus before releasing the GIL for permission. */
     long long startHandle = nextHandle();
     {
@@ -2070,7 +2188,7 @@ static PyObject *audio_recorder_start(PyObject *self, PyObject *args, PyObject *
         }
 
         std::lock_guard<std::mutex> lock(gMutex);
-        if (gRecorderStartHandle != startHandle || !gEngine || !gEngineReady) {
+        if (gRecorderStartHandle != startHandle) {
             PyErr_SetString(PyExc_RuntimeError, "Recording was cancelled while waiting for microphone permission.");
             return nullptr;
         }
@@ -2081,64 +2199,49 @@ static PyObject *audio_recorder_start(PyObject *self, PyObject *args, PyObject *
 
         AVAudioEngine *engine = gEngine;
         BOOL wasRunning = engine.isRunning;
-#if COCOA_PY_AUDIO_SESSION
-        AVAudioSessionCategory oldCategory = session.category;
-        AVAudioSessionMode oldMode = session.mode;
-        AVAudioSessionCategoryOptions oldOptions = session.categoryOptions;
-#endif
         AVAudioInputNode *inputNode = nil;
         BOOL tapInstalled = NO;
         NSString *failure = nil;
         auto rec = std::make_shared<RecorderRecord>();
         rec->handle = startHandle;
         std::vector<long long> suspendedChannels;
-        auto restorePlayback = [&]() -> NSString * {
-            NSString *error = nil;
-            for (long long handle : suspendedChannels) {
-                auto ch = channelRecord(handle);
-                if (!ch || ch->completed) continue;
-                @try {
-                    restoreChannelAfterEngineStop(ch);
-                } @catch (NSException *exception) {
-                    ch->error = exception.reason ?: @"Cannot restore playback after recording setup.";
-                }
-                if (ch->error) {
-                    if (!error) error = ch->error;
-                    completeChannel(handle);
-                }
-            }
-            suspendedChannels.clear();
-            return error;
-        };
         auto rollback = [&] {
             rec->recording = false;
+            bool shouldRestart = wasRunning;
             if (tapInstalled) {
                 @try { [inputNode removeTapOnBus:0]; }
                 @catch (NSException *exception) { }
             }
 #if COCOA_PY_AUDIO_SESSION
-            [session setCategory:oldCategory mode:oldMode options:oldOptions error:nil];
+            if (engine.isRunning) {
+                if (suspendedChannels.empty()) suspendChannelsForEngineStop(suspendedChannels);
+                [engine stop];
+            }
+            const bool needsPlayback = playbackNeedsEngine();
+            gStoppedAfterCapture = true;
+            const bool restored = finishCaptureSession();
+            shouldRestart = wasRunning && needsPlayback && restored;
 #endif
-            if (wasRunning && !engine.isRunning) {
+            if (shouldRestart && !engine.isRunning) {
                 NSString *error = restartAudioEngine();
                 if (error) pushAudioEvent(AudioEventKind::EngineError, 0, "", error);
             }
             // Even when restart fails, leave replacement buffers queued and
             // resumePending set so a later explicit/system resume can recover.
-            restorePlayback();
+            restoreChannelsAfterEngineStop(suspendedChannels);
         };
 
         @try {
             suspendChannelsForEngineStop(suspendedChannels);
             if (wasRunning) [engine stop];
 #if COCOA_PY_AUDIO_SESSION
-            if (![session setCategory:AVAudioSessionCategoryPlayAndRecord
-                          withOptions:(AVAudioSessionCategoryOptionMixWithOthers |
-                                       AVAudioSessionCategoryOptionDefaultToSpeaker)
-                                error:&err] || ![session setActive:YES error:&err]) {
-                failure = err.localizedDescription ?: @"Cannot configure the microphone audio session.";
-            }
+            failure = activateCaptureSession(session);
 #endif
+            if (!failure && !gEngineReady) {
+                // Create the graph in the capture category already selected above.
+                if (!ensureEngine(true)) failure = @"Audio engine unavailable.";
+                engine = gEngine;
+            }
             if (!failure) {
                 inputNode = engine.inputNode;
                 AVAudioFormat *recordFmt = [inputNode outputFormatForBus:0];
@@ -2211,7 +2314,7 @@ static PyObject *audio_recorder_start(PyObject *self, PyObject *args, PyObject *
         } @catch (NSException *exception) {
             failure = exception.reason ?: @"Cannot start recording.";
         }
-        if (!failure) failure = restorePlayback();
+        if (!failure) failure = restoreChannelsAfterEngineStop(suspendedChannels);
         if (failure) {
             rollback();
             raiseAudioError(failure);
@@ -2225,6 +2328,7 @@ static PyObject *audio_recorder_start(PyObject *self, PyObject *args, PyObject *
         }
         gRecorders.emplace(startHandle, rec);
         rec->recording = true;
+        gStoppedAfterCapture = false;
         return result;
     }
 }
@@ -2246,14 +2350,20 @@ static PyObject *audio_recorder_stop(PyObject *self, PyObject *args) {
         @catch (NSException *e) { }
         while (rec->callbacks.load(std::memory_order_acquire)) std::this_thread::yield();
 
-        /* Restore playback-only without another shared-engine restart.
-           recorder_start preserves and rebuilds player schedules around
-           the stop/start required for configuring microphone input. */
-        NSError *err = nil;
 #if COCOA_PY_AUDIO_SESSION
-        [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback
-                                         withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                                               error:&err];
+        // Removing the tap finishes capture into the file or buffer. Stop the
+        // I/O hardware as well before switching the session back to output.
+        const bool needsPlayback = playbackNeedsEngine();
+        std::vector<long long> channels;
+        suspendChannelsForEngineStop(channels);
+        [gEngine stop];
+        gStoppedAfterCapture = true;
+        if (finishCaptureSession() && needsPlayback && !gInterrupted) {
+            NSString *failure = restartAudioEngine();
+            if (failure) pushAudioEvent(AudioEventKind::EngineError, 0, "", failure);
+        }
+        NSString *failure = restoreChannelsAfterEngineStop(channels);
+        if (failure) pushAudioEvent(AudioEventKind::EngineError, 0, "", failure);
 #endif
     }
 
@@ -2389,6 +2499,10 @@ static PyObject *audio_close(PyObject *self, PyObject *args) {
         if (gEngine) {
             [gEngine stop];
         }
+#if COCOA_PY_AUDIO_SESSION
+        finishCaptureSession();
+#endif
+        gStoppedAfterCapture = false;
         gReverb = nil;
         gEQ = nil;
         gDelay = nil;
@@ -2436,11 +2550,11 @@ static void setupNotifications(void) {
                 gInterrupted = NO;
                 bool shouldResume = (opts & AVAudioSessionInterruptionOptionShouldResume) != 0;
                 pushAudioEvent(AudioEventKind::Interruption, 0, "ended", nil, 0, shouldResume);
-                if (shouldResume) {
+                if (shouldResume && (!gStoppedAfterCapture || playbackNeedsEngine())) {
                     NSString *error = restartAudioEngine();
                     if (error) pushAudioEvent(AudioEventKind::EngineError, 0, "", error);
                     else resumePendingChannels();
-                } else {
+                } else if (!shouldResume) {
                     for (auto &pair : gChannels) pauseChannel(&pair.second);
                     for (auto &pair : gOutputs) pair.second->state->paused = true;
                 }
@@ -2487,7 +2601,7 @@ static void setupNotifications(void) {
             std::lock_guard<std::mutex> lock(gMutex);
             if (gAudioEpoch != epoch || !gEngine) return;
             clearIdleVoices();
-            if (!gInterrupted) {
+            if (!gInterrupted && (!gStoppedAfterCapture || playbackNeedsEngine())) {
                 NSString *error = restartAudioEngine();
                 if (error) pushAudioEvent(AudioEventKind::EngineError, 0, "", error);
                 else resumePendingChannels();

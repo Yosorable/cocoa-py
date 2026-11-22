@@ -20,7 +20,12 @@ available through Python `help()`. Platform and lifetime details are in
 - `Recorder` supports in-memory recording and direct file recording. PCM stream
   input/output supports bounded capacity, read/write backpressure, and observable
   overflow/underrun counters. Their context managers release microphone and
-  playback resources.
+  playback resources. On iOS, recording reuses the host's duplex audio session
+  when available. With the system default session, playback uses the mixable
+  playback category. Stopping input releases this module's microphone I/O and
+  leaves the shared session active for other players. If recording temporarily
+  changed the category, it restores the prior configuration unless the host
+  has since changed the category, mode or options.
 - `Track` describes a source region, placement, gain, pan, rate and pitch.
   `mix(tracks, ...)` creates an in-memory Sound. `export(tracks, path, ...)`
   renders incrementally to WAV, CAF or M4A; `tail` includes effect decay.
