@@ -183,6 +183,7 @@ class Channel:
 
     @property
     def volume(self):
+        """Live channel gain. Finite nonnegative gains above 1 are allowed."""
         info = self._info()
         return info["volume"] if info else 0.0
 
@@ -193,6 +194,7 @@ class Channel:
 
     @property
     def pan(self):
+        """Stereo balance from -1 (left) to 1 (right)."""
         info = self._info()
         return info["pan"] if info else 0.0
 
@@ -245,7 +247,7 @@ class Channel:
             _audio.channel_seek(self._handle, float(time))
 
     def fade(self, target, duration=1.0):
-        """Fade volume to *target* over *duration* seconds."""
+        """Fade to a finite nonnegative gain over *duration* seconds."""
         if self._handle is not None:
             _audio.fade(self._handle, float(target), float(duration))
 
@@ -418,7 +420,11 @@ class Sound:
         """Play the sound. Returns a Channel immediately.
 
         If the sound is still decoding (``loaded`` is False), playback
-        starts automatically when decoding completes.
+        starts automatically when decoding completes. Ordinary sounds use
+        the shared mixer. Live rate, pitch and effect changes automatically
+        enable per-channel processing at the current playback position.
+        For decoded mono and stereo PCM, the audio thread takes the latest
+        channel settings at the start of each render block.
 
         Parameters
         ----------
@@ -1026,7 +1032,7 @@ def load(source):
 
 def play(source, *, loop=False, volume=1.0, pan=0.0, pitch=1.0, music=False,
          rate=None, semitones=0.0):
-    """One-shot: load and play a sound. Returns (Sound, Channel)."""
+    """Load and play a sound with Sound.play options. Returns (Sound, Channel)."""
     snd = Sound(source)
     ch = snd.play(loop=loop, volume=volume, pan=pan, pitch=pitch, music=music,
                   rate=rate, semitones=semitones)

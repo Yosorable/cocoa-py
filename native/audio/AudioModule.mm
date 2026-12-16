@@ -20,15 +20,15 @@
 #import <string>
 #import <memory>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <utility>
 #include <optional>
-#include <thread>
-#include <array>
 
 #import "AudioModule.h"
 #include "AudioBuffers.h"
+#include "AudioPCMVoices.h"
 
 #if COCOA_PY_UIKIT || defined(COCOA_PY_AUDIO_IOS_TESTS)
 #define COCOA_PY_AUDIO_SESSION 1
@@ -71,6 +71,7 @@ struct SoundRecord {
 struct ChannelRecord {
     long long handle;
     long long soundHandle;
+    PCMVoice *mixed = nullptr; // Owned by the sample-rate pool until disconnected.
     __strong AVAudioPlayerNode *player;
     __strong AVAudioUnitVarispeed *varispeed;
     __strong AVAudioUnitTimePitch *timePitch;
@@ -86,8 +87,6 @@ struct ChannelRecord {
     double duration = 0;
     double positionOffset = 0;  // source position at the start of this schedule
     double pausedPosition = 0;
-    AVAudioFramePosition timelineOrigin = 0;
-    BOOL warmPlayback = NO;
     float volume;
     float pan;
     float pitch;  // playback rate
@@ -97,6 +96,7 @@ struct ChannelRecord {
     float fadeTarget;
     double fadeDuration;    // total fade time in seconds
     double fadeElapsed;     // time elapsed since fade began
+    double fadeStartTime = 0;
     BOOL fadeActive;        // YES while fading
     __strong AVAudioPCMBuffer *soundBuffer;  // retained until playback finishes
     std::shared_ptr<AudioFileAccess> fileAccess;
@@ -105,6 +105,7 @@ struct ChannelRecord {
     unsigned queuedSegments = 0;
     int generation;     // incremented on chain rebuild; stale completion handlers check this
     /* per-channel effects (nil = not active) */
+    int reverbPreset = -1, distortionPreset = -1;
     __strong AVAudioUnitReverb *chReverb;
     __strong AVAudioUnitDelay *chDelay;
     __strong AVAudioUnitDistortion *chDistortion;
@@ -119,15 +120,13 @@ static std::unordered_map<long long, SoundRecord> gSounds;
 static std::unordered_map<long long, ChannelRecord> gChannels;
 static __strong AVAudioEngine *gEngine = nil;
 static __strong AVAudioMixerNode *gMixer = nil;
-struct IdleVoice {
-    __strong AVAudioPlayerNode *player;
-    __strong AVAudioUnitVarispeed *varispeed;
-    __strong AVAudioUnitTimePitch *timePitch;
-    __strong AVAudioFormat *format;
-};
-static std::vector<IdleVoice> gIdleVoices;
-static constexpr size_t kMaxIdleVoices = 16;
+static constexpr double kVoiceRetentionSeconds = 2.;
 static unsigned long long gVoicesCreated = 0, gVoicesReused = 0;
+struct PCMSource {
+    __strong AVAudioSourceNode *node;
+    std::shared_ptr<PCMVoicePool> pool;
+};
+static std::vector<PCMSource> gPCMSources;
 static dispatch_queue_t gLoadQueue = nullptr;  // serial queue for async decode
 static __strong AVAudioUnitReverb *gReverb = nil;
 static __strong AVAudioUnitEQ *gEQ = nil;
@@ -385,8 +384,9 @@ static NSString *resolveAudioPath(const char *path) {
     return [cwd stringByAppendingPathComponent:p];
 }
 
-static void disconnectChannel(ChannelRecord *ch, bool reuse = false, bool finished = false);
+static void disconnectChannel(ChannelRecord *ch);
 static void completeChannel(long long handle, BOOL stopped = NO);
+static void ensureFadeTimer();
 
 static BOOL raiseAudioError(NSString *error) {
     if (!error) return NO;
@@ -414,13 +414,14 @@ static BOOL channelReady(ChannelRecord *ch) { return ch->soundBuffer || ch->stre
 static double channelPosition(ChannelRecord *ch) {
     if (!ch || ch->completed) return 0;
     if (ch->paused || ch->resumePending) return ch->pausedPosition;
+    if (ch->mixed) return uint32_t(ch->mixed->cursor.load()) / ch->mixed->pool->rate;
     double pos = ch->positionOffset;
     AVAudioTime *nodeTime = (channelReady(ch) && ch->player.engine) ? ch->player.lastRenderTime : nil;
     if (nodeTime && nodeTime.isSampleTimeValid) {
         AVAudioTime *time = [ch->player playerTimeForNodeTime:nodeTime];
         double sr = channelFormat(ch).sampleRate;
         if (time && time.isSampleTimeValid && sr > 0)
-            pos += (double)(time.sampleTime - ch->timelineOrigin) / sr;
+            pos += double(time.sampleTime) / sr;
     }
     if (ch->looping && ch->duration > 0) pos = fmod(pos, ch->duration);
     return std::clamp(pos, 0.0, ch->duration);
@@ -429,6 +430,7 @@ static double channelPosition(ChannelRecord *ch) {
 static void pauseChannel(ChannelRecord *ch) {
     if (!ch || ch->completed) return;
     if (ch->paused) { ch->resumePending = NO; return; }
+    if (ch->mixed) ch->mixed->playing = false;
     ch->pausedPosition = channelPosition(ch);
     if (channelReady(ch)) [ch->player pause];
     ch->paused = YES;
@@ -461,8 +463,20 @@ static NSString *startChannelPlayback(ChannelRecord *ch) {
     @try {
         NSString *error = restartAudioEngine();
         if (error) return error;
-        if (channelReady(ch) && (!ch->warmPlayback || !ch->player.isPlaying)) [ch->player play];
-        ch->warmPlayback = NO;
+        if (ch->mixed) {
+            ch->mixed->playing = true;
+        } else if (channelReady(ch) && !ch->player.isPlaying) {
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000 || __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000
+            if (@available(iOS 27.0, macOS 27.0, *)) {
+                NSError *playError = nil;
+                if (![ch->player playAndReturnError:&playError])
+                    return playError.localizedDescription ?: @"Cannot start audio playback.";
+            } else
+#endif
+            {
+                [ch->player play];
+            }
+        }
         ch->resumePending = NO;
     } @catch (NSException *exception) {
         return exception.reason ?: @"Cannot resume audio playback.";
@@ -544,6 +558,14 @@ static void fillStreamSegments(ChannelRecord *ch) {
 }
 
 static BOOL rescheduleFromPosition(ChannelRecord *ch, double posSec) {
+    if (ch->mixed) {
+        auto *voice = ch->mixed;
+        double rate = voice->pool->rate;
+        uint32_t frame = uint32_t(std::clamp(posSec * rate, 0., double(voice->frames - 1)));
+        voice->seek(frame);
+        ch->positionOffset = ch->pausedPosition = frame / rate;
+        return YES;
+    }
     if (ch->streamFile) {
         double sr = ch->streamFile.processingFormat.sampleRate;
         ch->nextStreamFrame = (AVAudioFramePosition)(std::clamp(posSec, 0.0, (ch->streamFile.length - 1) / sr) * sr);
@@ -564,12 +586,6 @@ static BOOL rescheduleFromPosition(ChannelRecord *ch, double posSec) {
     AVAudioFrameCount startFrame = (AVAudioFrameCount)(std::clamp(posSec, 0.0, lastPosition) * sr);
     ch->positionOffset = (double)startFrame / sr;
     ch->pausedPosition = ch->positionOffset;
-    ch->timelineOrigin = 0;
-    if (ch->warmPlayback) {
-        AVAudioTime *renderTime = ch->player.lastRenderTime;
-        AVAudioTime *playerTime = renderTime ? [ch->player playerTimeForNodeTime:renderTime] : nil;
-        if (playerTime.isSampleTimeValid) ch->timelineOrigin = playerTime.sampleTime;
-    }
     AVAudioPCMBuffer *buffer = ch->soundBuffer;
     if (startFrame > 0) {
         AVAudioFrameCount remain = totalFrames - startFrame;
@@ -615,70 +631,125 @@ static bool coupledPlaybackPitch(float rate, float semitones) {
     return std::abs(rate - shiftedRate) <= tolerance;
 }
 
-/* Chain: Player → Varispeed → TimePitch → [active effects...] → Mixer. */
+static bool changesPitchOrRate(const ChannelRecord *ch) {
+    return ch->pitch != 1.f || ch->semitones != 0.f;
+}
+
+static PCMTimeStage::Mode playbackMode(const ChannelRecord *ch) {
+    if (!changesPitchOrRate(ch)) return PCMTimeStage::Mode::neutral;
+    return ch->pitch != 1.f && coupledPlaybackPitch(ch->pitch, ch->semitones)
+        ? PCMTimeStage::Mode::resample : PCMTimeStage::Mode::stretch;
+}
+
 static void applyChannelPitch(ChannelRecord *ch) {
-    const bool coupled = coupledPlaybackPitch(ch->pitch, ch->semitones);
-    const float speed = coupled ? ch->pitch : 1.0f;
-    const float stretch = coupled ? 1.0f : ch->pitch;
-    const float cents = coupled ? 0.0f : ch->semitones * 100.0f;
+    const auto mode = playbackMode(ch);
+    const float speed = mode == PCMTimeStage::Mode::resample ? ch->pitch : 1.f;
+    const BOOL bypass = mode != PCMTimeStage::Mode::stretch;
+    const float stretch = bypass ? 1.f : ch->pitch;
+    const float cents = bypass ? 0.f : ch->semitones * 100.f;
     if (ch->varispeed.rate != speed) ch->varispeed.rate = speed;
     if (ch->varispeed.bypass != (speed == 1.0f)) ch->varispeed.bypass = speed == 1.0f;
     if (ch->timePitch.rate != stretch) ch->timePitch.rate = stretch;
     if (ch->timePitch.pitch != cents) ch->timePitch.pitch = cents;
-    const BOOL bypass = stretch == 1.0f && cents == 0.0f;
     if (ch->timePitch.bypass != bypass) ch->timePitch.bypass = bypass;
 }
 
-static void clearIdleVoices(void) {
-    for (auto &voice : gIdleVoices) {
-        @try {
-            [voice.player stop];
-            if (voice.player.engine) [gEngine detachNode:voice.player];
-            if (voice.varispeed.engine) [gEngine detachNode:voice.varispeed];
-            if (voice.timePitch.engine) [gEngine detachNode:voice.timePitch];
-        } @catch (NSException *) { }
+static AVAudioNode *connectPitchNodes(ChannelRecord *ch, AVAudioEngine *engine,
+                                      AVAudioNode *input, AVAudioFormat *fmt) {
+    if (!ch->timePitch) {
+        ch->varispeed = [AVAudioUnitVarispeed new];
+        ch->timePitch = [AVAudioUnitTimePitch new];
     }
-    gIdleVoices.clear();
+    applyChannelPitch(ch);
+    [engine attachNode:ch->varispeed];
+    [engine attachNode:ch->timePitch];
+    [engine connect:input to:ch->varispeed format:fmt];
+    [engine connect:ch->varispeed to:ch->timePitch format:fmt];
+    return ch->timePitch;
 }
+
+static PCMVoicePool *pcmPool(double rate) {
+    for (const auto &source : gPCMSources)
+        if (source.pool->rate == rate) return source.pool.get();
+
+    // Mix at the source rate. AVAudioEngine converts once for the whole bus.
+    auto pool = std::make_shared<PCMVoicePool>(rate, gMasterVolume);
+    const bool realtime = !gEngine.isInManualRenderingMode;
+    auto format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:rate channels:2];
+    auto node = [[AVAudioSourceNode alloc] initWithFormat:format renderBlock:
+        ^OSStatus(BOOL *silence, const AudioTimeStamp *, AVAudioFrameCount frames, AudioBufferList *output) {
+            if (output->mNumberBuffers != 2) return kAudio_ParamError;
+            auto *left = static_cast<float *>(output->mBuffers[0].mData);
+            auto *right = static_cast<float *>(output->mBuffers[1].mData);
+            std::fill_n(left, frames, 0.f);
+            std::fill_n(right, frames, 0.f);
+            *silence = !pool->mix(left, right, frames, realtime);
+            return noErr;
+        }];
+    // Convert in the source node, where a hard stop can clear this bus's
+    // filter history without resetting any other mixer inputs.
+    auto output = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:
+                   [gMixer outputFormatForBus:0].sampleRate channels:2];
+    @try {
+        [gEngine attachNode:node];
+        [gEngine connect:node to:gMixer format:output];
+    } @catch (NSException *) {
+        if (node.engine) [gEngine detachNode:node];
+        @throw;
+    }
+    gPCMSources.push_back({node, pool});
+    return pool.get();
+}
+
+// Trim unused slots after a burst. Detaching an empty rate group also removes
+// its sample-rate converter from the running graph.
+static void trimPCMSources(bool all = false) {
+    const double cutoff = CACurrentMediaTime() - kVoiceRetentionSeconds;
+    for (auto it = gPCMSources.begin(); it != gPCMSources.end();) {
+        auto &pool = *it->pool;
+        pool.reclaim();
+        while (!pool.idle.empty() && pool.idle.back().retiredAt < cutoff) pool.idle.pop_back();
+        while (!pool.processors.empty() && pool.processors.back()->idleSince < cutoff) pool.processors.pop_back();
+        if (all || (pool.active.empty() && pool.retired.empty() && pool.idle.empty())) {
+            if (it->node.engine) [gEngine detachNode:it->node];
+            it = gPCMSources.erase(it);
+        } else ++it;
+    }
+}
+
+static void schedulePCMFade(ChannelRecord *ch) {
+    double seconds = std::max(0., ch->fadeDuration - ch->fadeElapsed);
+    double frames = std::min(seconds * ch->mixed->pool->rate, double(INT64_MAX));
+    ch->mixed->setRamp(ch->volume, ch->fadeTarget, std::max<uint64_t>(1, uint64_t(std::round(frames))));
+}
+
+static void updatePCMFade(ChannelRecord *ch) {
+    if (!ch->fadeActive || !ch->mixed || ch->mixed->rendered.load() != ch->mixed->submitted) return;
+    ch->volume = ch->mixed->level.load();
+    ch->fadeElapsed = ch->mixed->elapsed.load() / ch->mixed->pool->rate;
+    if (ch->fadeElapsed + .5 / ch->mixed->pool->rate >= ch->fadeDuration) ch->fadeActive = NO;
+}
+
+static NSString *preparePCMProcessing(ChannelRecord *ch);
 
 static void connectChannel(ChannelRecord *ch) {
     AVAudioFormat *fmt = channelFormat(ch);
-    if (!ch->player) {
-        bool plain = !ch->streamFile && !ch->effectMixer && !ch->chReverb && !ch->chDelay && !ch->chDistortion && !ch->chEQ;
-        for (size_t i = plain ? gIdleVoices.size() : 0; i > 0; --i) {
-            auto &voice = gIdleVoices[i - 1];
-            if (voice.player.engine == gEngine && voice.varispeed.engine == gEngine && voice.timePitch.engine == gEngine
-                && [voice.format isEqual:fmt]) {
-                ch->player = voice.player;
-                ch->varispeed = voice.varispeed;
-                ch->timePitch = voice.timePitch;
-                ch->warmPlayback = ch->player.isPlaying;
-                gIdleVoices.erase(gIdleVoices.begin() + (i - 1));
-                ++gVoicesReused;
-                // Stop the empty warm transport before scheduling so this
-                // paused pending channel starts on a fresh timeline.
-                if (ch->paused && ch->warmPlayback) {
-                    [ch->player stop];
-                    [ch->varispeed reset];
-                    ch->warmPlayback = NO;
-                }
-                applyChannelPitch(ch);
-                return;
-            }
-        }
-        ch->player = [[AVAudioPlayerNode alloc] init];
-        ch->varispeed = [[AVAudioUnitVarispeed alloc] init];
-        ch->timePitch = [[AVAudioUnitTimePitch alloc] init];
-        ++gVoicesCreated;
+    if (!ch->player && !ch->streamFile && ch->soundBuffer.frameLength &&
+        fmt.channelCount <= 2 && !fmt.isInterleaved && ch->soundBuffer.floatChannelData) {
+        auto pool = pcmPool(fmt.sampleRate);
+        pool->reclaim();
+        if (pool->idle.empty()) ++gVoicesCreated;
+        else ++gVoicesReused;
+        ch->mixed = pool->acquire(ch->soundBuffer, ch->looping, ch->volume, ch->pan);
+        if (changesPitchOrRate(ch) || ch->chReverb || ch->chDelay || ch->chDistortion || ch->chEQ)
+            ch->error = preparePCMProcessing(ch);
+        if (ch->fadeActive) schedulePCMFade(ch);
+        return;
     }
-    applyChannelPitch(ch);
+    // Streams and multichannel sources keep their own file/format transport.
+    if (!ch->player) ch->player = [AVAudioPlayerNode new];
     [gEngine attachNode:ch->player];
-    [gEngine attachNode:ch->varispeed];
-    [gEngine attachNode:ch->timePitch];
-    [gEngine connect:ch->player to:ch->varispeed format:fmt];
-    [gEngine connect:ch->varispeed to:ch->timePitch format:fmt];
-
-    AVAudioNode *prev = ch->timePitch;
+    AVAudioNode *prev = connectPitchNodes(ch, gEngine, ch->player, fmt);
     AVAudioNode *effects[] = {ch->chReverb, ch->chDelay, ch->chDistortion, ch->chEQ};
     AVAudioFormat *effectFormat = fmt;
     if (fmt.channelCount != 2 && (ch->chReverb || ch->chDelay || ch->chDistortion || ch->chEQ)) {
@@ -700,34 +771,25 @@ static void connectChannel(ChannelRecord *ch) {
 }
 
 /* Disconnect and detach all of a channel's nodes */
-static void disconnectChannel(ChannelRecord *ch, bool reuse, bool finished) {
+static void disconnectChannel(ChannelRecord *ch) {
     ch->generation++;
-    // Finished handles keep only query state. The stopped nodes may serve a
-    // new handle without rebuilding the running engine graph for each sound.
-    if (reuse && !ch->error && ch->soundBuffer && !ch->streamFile
-        && ch->player.engine == gEngine && ch->varispeed.engine == gEngine && ch->timePitch.engine == gEngine
-        && !ch->effectMixer && !ch->chReverb && !ch->chDelay && !ch->chDistortion && !ch->chEQ
-        && gIdleVoices.size() < kMaxIdleVoices) {
-        @try {
-            // Natural completion keeps the cached player's timeline running.
-            // Reset resampling history only when stopping resets that timeline;
-            // otherwise a later iOS render can overrun the resampler buffer.
-            if (!finished) {
-                [ch->player stop];
-                [ch->varispeed reset];
-            }
-            ch->varispeed.bypass = YES;
-            [ch->timePitch reset];
-            ch->timePitch.bypass = YES;
-            gIdleVoices.push_back({ch->player, ch->varispeed, ch->timePitch, channelFormat(ch)});
-            ch->player = nil;
-            ch->varispeed = nil;
-            ch->timePitch = nil;
-            return;
-        } @catch (NSException *) { }
+    if (ch->mixed) {
+        auto pool = ch->mixed->pool;
+        const bool cancelled = !ch->mixed->finished();
+        pool->release(ch->mixed);
+        if (cancelled && pool->active.empty()) {
+            for (const auto &source : gPCMSources)
+                if (source.pool.get() == pool) [source.node reset];
+        }
+        ch->mixed = nullptr;
+        ch->chReverb = nil;
+        ch->chDelay = nil;
+        ch->chDistortion = nil;
+        ch->chEQ = nil;
+        return;
     }
     @try {
-        if (ch->player) [ch->player stop];
+        if (ch->player.engine) [ch->player stop];
         /* Detach removes all connections automatically */
         AVAudioNode *nodes[] = {ch->player, ch->varispeed, ch->timePitch, ch->effectMixer,
                                 ch->chReverb, ch->chDelay,
@@ -753,7 +815,7 @@ static void completeChannel(long long handle, BOOL stopped) {
     ch->stopped = stopped;
     pushAudioEvent(AudioEventKind::PlaybackEnded, handle,
                    ch->error ? "failed" : stopped ? "stopped" : "finished", ch->error);
-    disconnectChannel(ch, true, !stopped);
+    disconnectChannel(ch);
     ch->player = nil;
     ch->varispeed = nil;
     ch->timePitch = nil;
@@ -769,12 +831,11 @@ static void completeChannel(long long handle, BOOL stopped) {
 }
 
 static void suspendChannelsForEngineStop(std::vector<long long> &suspendedChannels) {
-    // Idle transports also lose their engine timeline during recording setup.
-    clearIdleVoices();
     suspendedChannels.reserve(gChannels.size());
     for (auto &entry : gChannels) {
         auto &ch = entry.second;
-        if (ch.completed || !channelReady(&ch)) continue;
+        // A source node keeps its PCM cursor when the engine is stopped.
+        if (ch.completed || ch.mixed || !channelReady(&ch)) continue;
         double position = channelPosition(&ch);
         suspendedChannels.push_back(ch.handle);
         // Engine stop can discard queued audio without clearing isPlaying.
@@ -788,27 +849,21 @@ static void suspendChannelsForEngineStop(std::vector<long long> &suspendedChanne
 
 // Called after recording setup has stopped the old player and saved its position.
 static void restoreChannelAfterEngineStop(ChannelRecord *ch) {
-    // Recreate the transport and both processors together so completion latency
+    // Recreate the transport and any processors together so completion latency
     // and resampling history belong to the replacement player's timeline.
     // Keep the existing downstream effects and mixer input connection.
-    AVAudioConnectionPoint *destination = [gEngine outputConnectionPointsForNode:ch->timePitch outputBus:0].firstObject;
+    AVAudioNode *output = ch->timePitch ? (AVAudioNode *)ch->timePitch : ch->player;
+    AVAudioConnectionPoint *destination = [gEngine outputConnectionPointsForNode:output outputBus:0].firstObject;
     AVAudioNode *nodes[] = {ch->player, ch->varispeed, ch->timePitch};
     for (AVAudioNode *node : nodes) {
         if (node.engine) [gEngine detachNode:node];
     }
     ch->player = [AVAudioPlayerNode new];
-    ch->varispeed = [AVAudioUnitVarispeed new];
-    ch->timePitch = [AVAudioUnitTimePitch new];
-    ++gVoicesCreated;
-    ch->warmPlayback = NO;
-    ch->timelineOrigin = 0;
-    applyChannelPitch(ch);
+    ch->varispeed = nil;
+    ch->timePitch = nil;
     [gEngine attachNode:ch->player];
-    [gEngine attachNode:ch->varispeed];
-    [gEngine attachNode:ch->timePitch];
-    [gEngine connect:ch->player to:ch->varispeed format:channelFormat(ch)];
-    [gEngine connect:ch->varispeed to:ch->timePitch format:channelFormat(ch)];
-    [gEngine connect:ch->timePitch to:destination.node fromBus:0 toBus:destination.bus format:channelFormat(ch)];
+    output = connectPitchNodes(ch, gEngine, ch->player, channelFormat(ch));
+    [gEngine connect:output to:destination.node fromBus:0 toBus:destination.bus format:channelFormat(ch)];
     ch->player.volume = ch->volume * gMasterVolume;
     ch->player.pan = ch->pan;
     if (rescheduleFromPosition(ch, ch->pausedPosition)
@@ -835,14 +890,104 @@ static NSString *restoreChannelsAfterEngineStop(std::vector<long long> &channels
     return error;
 }
 
+static bool needsTimeStage(const ChannelRecord *ch, const PCMProcessor::State &target) {
+    // A rate command before the very first pull also changes how many
+    // latency frames the renderer must discard. Prepare those off-thread.
+    return !target.time || target.time->mode != playbackMode(ch)
+        || (target.rate != ch->pitch && target.time->prime.load());
+}
+
+// Prepare a new connection/bypass configuration away from the render thread.
+// The old graph remains usable until the renderer accepts the new snapshot.
+static NSString *prepareTimeStage(ChannelRecord *ch, PCMProcessor &processor, AVAudioFormat *fmt) {
+    auto &voice = *ch->mixed;
+    const auto mode = playbackMode(ch);
+    processor.collect();
+    std::shared_ptr<PCMTimeStage> time;
+    if (mode != PCMTimeStage::Mode::neutral && !processor.idle.empty()) {
+        time = std::move(processor.idle.front());
+        processor.idle.pop_front();
+    }
+    if (!time) {
+        time = std::make_shared<PCMTimeStage>(voice.pool->rate);
+        if (!time->allocate(fmt)) return @"Cannot allocate channel processing buffers.";
+    }
+    if (mode == PCMTimeStage::Mode::neutral) {
+        ch->varispeed = nil;
+        ch->timePitch = nil;
+    } else if (time->engine) {
+        ch->varispeed = time->speed;
+        ch->timePitch = time->pitch;
+        applyChannelPitch(ch);
+        [time->engine reset];
+    } else {
+        time->attach(fmt);
+        ch->varispeed = nil;
+        ch->timePitch = nil;
+        connectPitchNodes(ch, time->engine, time->source, fmt);
+        time->speed = ch->varispeed;
+        time->pitch = ch->timePitch;
+        [time->engine connect:ch->timePitch to:time->engine.mainMixerNode format:fmt];
+        if (NSString *error = time->start(fmt)) return error;
+    }
+    time->left = voice.left;
+    time->right = voice.right;
+    time->frames = voice.frames;
+    time->loop = voice.looping;
+    time->prepare(mode, ch->pitch, ch->semitones);
+    if (voice.playing) time->blend = PCMTimeStage::Blend::original;
+    processor.target.time = std::move(time);
+    return nil;
+}
+
+static NSString *preparePCMProcessing(ChannelRecord *ch) {
+    auto &voice = *ch->mixed;
+    auto fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:voice.pool->rate channels:2];
+    std::unique_ptr<PCMProcessor> prepared;
+    if (!voice.processing) prepared = std::make_unique<PCMProcessor>(voice.pool->processors);
+    auto &processor = prepared ? *prepared : *voice.processing;
+    auto &target = processor.target;
+    if (needsTimeStage(ch, target)) {
+        if (NSString *error = prepareTimeStage(ch, processor, fmt)) return error;
+    }
+    target.rate = ch->pitch;
+    target.semitones = ch->semitones;
+    AVAudioUnitEffect *effects[] = {ch->chReverb, ch->chDelay, ch->chDistortion, ch->chEQ};
+    for (unsigned i = 0; i < target.effects.size(); ++i) {
+        auto &slot = target.effects[i];
+        if (!effects[i] || (slot.stage && slot.stage->node == effects[i])) continue;
+        auto effect = std::make_shared<PCMEffect>();
+        if (NSString *error = effect->prepare(effects[i], fmt, PCMProcessor::blockSize,
+                                              voice.playing ? target.time->transitionLength : 0)) return error;
+        slot = {};
+        slot.enabled = !effects[i].bypass;
+        // The renderer implements bypass by skipping this stage. A request
+        // queued during decoding may already have disabled the native node.
+        if (!slot.enabled) effects[i].bypass = NO;
+        slot.stage = std::move(effect);
+    }
+    processor.publish();
+    if (prepared) {
+        voice.processing = std::move(prepared);
+        voice.publishedProcessor = voice.processing.get();
+    }
+    return nil;
+}
+
 /* Rebuild a channel's audio chain after adding an effect node.
    Preserves playback position and play/pause state.
    Increments generation to invalidate stale completion handlers. */
 static BOOL rebuildChannelChain(ChannelRecord *ch) {
-    if (!ch->player || !channelReady(ch)) return YES;
+    if ((!ch->player && !ch->mixed) || !channelReady(ch)) return YES;
 
     @autoreleasepool {
         @try {
+            if (ch->mixed) {
+                ch->error = preparePCMProcessing(ch);
+                if (!raiseAudioError(ch->error)) return YES;
+                completeChannel(ch->handle);
+                return NO;
+            }
             double posSec = channelPosition(ch);
 
             /* Stop/detach; stale completion handlers are dispatched to the main queue. */
@@ -877,6 +1022,27 @@ static BOOL rebuildChannelChain(ChannelRecord *ch) {
     return YES;
 }
 
+static BOOL updateChannelPitch(ChannelRecord *ch) {
+    if (!ch->timePitch) return changesPitchOrRate(ch) ? rebuildChannelChain(ch) : YES;
+    @try {
+        if (ch->mixed) {
+            auto &processor = *ch->mixed->processing;
+            if (needsTimeStage(ch, processor.target)) return rebuildChannelChain(ch);
+            processor.target.rate = ch->pitch;
+            processor.target.semitones = ch->semitones;
+            processor.publish();
+        } else {
+            applyChannelPitch(ch);
+        }
+    } @catch (NSException *exception) {
+        ch->error = exception.reason ?: @"Cannot update channel pitch or speed.";
+        raiseAudioError(ch->error);
+        completeChannel(ch->handle);
+        return NO;
+    }
+    return YES;
+}
+
 /* ─────────────────────────────────────────────────────────────────────── */
 /* Python functions                                                        */
 /* ─────────────────────────────────────────────────────────────────────── */
@@ -900,6 +1066,9 @@ static void fulfillPendingPlays(SoundRecord *snd) {
         crec->duration = snd->duration;
         @try {
             connectChannel(crec);
+            if (crec->fadeActive) crec->fadeStartTime = CACurrentMediaTime();
+            if (crec->mixed || crec->fadeActive) ensureFadeTimer();
+            if (crec->error) { completeChannel(handle); continue; }
             crec->player.volume = crec->volume * gMasterVolume;
             crec->player.pan = crec->pan;
             if (!rescheduleFromPosition(crec, crec->positionOffset)) {
@@ -1390,7 +1559,7 @@ static PyObject *audio_generate_noise(PyObject *self, PyObject *args, PyObject *
     }
 }
 
-// ── play(sound_handle, *, loop=False, volume=1.0, pan=0.0, pitch=1.0, music=False) → channel_handle ──
+// ── play(sound_handle, **options) → channel_handle ──
 
 static PyObject *audio_play(PyObject *self, PyObject *args, PyObject *kwargs) {
     (void)self;
@@ -1485,9 +1654,10 @@ static PyObject *audio_play(PyObject *self, PyObject *args, PyObject *kwargs) {
         ChannelRecord *crec = &gChannels[ch];
         @try {
             connectChannel(crec);
+            if (crec->mixed) ensureFadeTimer();
             crec->player.volume = volume * gMasterVolume;
             crec->player.pan = pan;
-            if (rescheduleFromPosition(crec, 0)) crec->error = startChannelPlayback(crec);
+            if (!crec->error && rescheduleFromPosition(crec, 0)) crec->error = startChannelPlayback(crec);
         } @catch (NSException *exception) {
             crec->error = exception.reason ?: @"Cannot start audio playback.";
         }
@@ -1512,7 +1682,7 @@ static PyObject *audio_stop(PyObject *self, PyObject *args) {
     if (it != gChannels.end()) {
         if (!it->second.completed) pushAudioEvent(AudioEventKind::PlaybackEnded, h, "stopped");
         @autoreleasepool {
-            disconnectChannel(&it->second, true);
+            disconnectChannel(&it->second);
         }
         gChannels.erase(it);
     }
@@ -1567,11 +1737,19 @@ static PyObject *audio_set_volume(PyObject *self, PyObject *args) {
     long long h = 0;
     float vol = 1.0f;
     if (!PyArg_ParseTuple(args, "Lf", &h, &vol)) return nullptr;
+    if (!std::isfinite(vol) || vol < 0) {
+        PyErr_SetString(PyExc_ValueError, "Volume must be finite and nonnegative.");
+        return nullptr;
+    }
 
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (ch && !ch->completed) {
         ch->volume = vol;
+        if (ch->mixed) {
+            ch->fadeActive = NO;
+            ch->mixed->setRamp(vol, vol, 0);
+        }
         if (ch->player) ch->player.volume = vol * gMasterVolume;
     }
     Py_RETURN_NONE;
@@ -1584,11 +1762,16 @@ static PyObject *audio_set_pan(PyObject *self, PyObject *args) {
     long long h = 0;
     float pan = 0.0f;
     if (!PyArg_ParseTuple(args, "Lf", &h, &pan)) return nullptr;
+    if (!std::isfinite(pan) || pan < -1.f || pan > 1.f) {
+        PyErr_SetString(PyExc_ValueError, "Pan must be -1...1.");
+        return nullptr;
+    }
 
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (ch && !ch->completed) {
         ch->pan = pan;
+        if (ch->mixed) ch->mixed->setPan(pan);
         if (ch->player) ch->player.pan = pan;
     }
     Py_RETURN_NONE;
@@ -1609,27 +1792,60 @@ static PyObject *audio_set_pitch(PyObject *self, PyObject *args) {
     ChannelRecord *ch = channelRecord(h);
     if (ch && !ch->completed) {
         ch->pitch = rate;
-        if (ch->timePitch) applyChannelPitch(ch);
+        if (!updateChannelPitch(ch)) return nullptr;
     }
     Py_RETURN_NONE;
 }
 
 // ── Fade timer (DispatchSourceTimer, native-driven) ──
 
-static void fadeTimerTick(void) {
-    static double lastTime = 0;
-    double now = CACurrentMediaTime();
-    double dt = (lastTime > 0) ? (now - lastTime) : (1.0 / 60.0);
-    lastTime = now;
+// Source exhaustion precedes presentation. Include both the source node's
+// converter and the downstream device latency, which can change with routes.
+static bool pcmPresented(PCMVoice *voice) {
+    for (const auto &source : gPCMSources) {
+        if (source.pool.get() != voice->pool) continue;
+        const auto end = voice->endFrame.load();
+        const auto through = voice->pool->renderedThrough.load();
+        const double seconds = source.node.latency + source.node.outputPresentationLatency;
+        return through >= end && double(through - end) >= seconds * voice->pool->rate;
+    }
+    return false;
+}
 
+// The render thread publishes progress only. Deliver events, drop buffer
+// references and shrink the idle pools on the control side.
+static void servicePCMVoices() {
+    for (auto it = gChannels.begin(); it != gChannels.end();) {
+        auto &ch = (it++)->second;
+        if (!ch.mixed) continue;
+        if (ch.mixed->processing && ch.mixed->processing->failed) {
+            ch.error = @"Cannot render channel processing.";
+            completeChannel(ch.handle);
+            continue;
+        }
+        if (ch.mixed->processing) ch.mixed->processing->collect();
+        updatePCMFade(&ch);
+        if (ch.mixed->finished()) {
+            const bool stopped = (ch.mixed->cursor.load() & PCMVoice::stopped) != 0;
+            if (stopped || pcmPresented(ch.mixed)) completeChannel(ch.handle, stopped);
+        }
+    }
+    trimPCMSources();
+}
+
+static void fadeTimerTick(unsigned long long epoch) {
     std::lock_guard<std::mutex> lock(gMutex);
-    BOOL anyActive = NO;
+    if (gAudioEpoch != epoch) return;
+    double now = CACurrentMediaTime();
+
+    if (!gPCMSources.empty()) servicePCMVoices();
+    BOOL anyActive = !gPCMSources.empty();
     std::vector<long long> toRemove;
     for (auto &pair : gChannels) {
         ChannelRecord &ch = pair.second;
-        if (ch.completed || !ch.fadeActive) continue;
+        if (ch.completed || ch.mixed || !ch.fadeActive || !channelReady(&ch)) continue;
         anyActive = YES;
-        ch.fadeElapsed += dt;
+        ch.fadeElapsed = now - ch.fadeStartTime;
         double t = ch.fadeElapsed / ch.fadeDuration;
         if (t >= 1.0) {
             ch.volume = ch.fadeTarget;
@@ -1649,7 +1865,6 @@ static void fadeTimerTick(void) {
     if (!anyActive && gFadeTimer && gFadeTimerRunning) {
         dispatch_suspend(gFadeTimer);
         gFadeTimerRunning = NO;
-        lastTime = 0;
     }
 }
 
@@ -1661,7 +1876,8 @@ static void ensureFadeTimer(void) {
                                   dispatch_time(DISPATCH_TIME_NOW, 0),
                                   (uint64_t)(16 * NSEC_PER_MSEC),
                                   (uint64_t)(2 * NSEC_PER_MSEC));
-        dispatch_source_set_event_handler(gFadeTimer, ^{ fadeTimerTick(); });
+        const auto epoch = gAudioEpoch;
+        dispatch_source_set_event_handler(gFadeTimer, ^{ fadeTimerTick(epoch); });
         dispatch_resume(gFadeTimer);
         gFadeTimerRunning = YES;
     } else if (!gFadeTimerRunning) {
@@ -1686,16 +1902,25 @@ static PyObject *audio_fade(PyObject *self, PyObject *args) {
     long long h = 0;
     float target = 0.0f, duration = 1.0f;
     if (!PyArg_ParseTuple(args, "Lff", &h, &target, &duration)) return nullptr;
+    if (!std::isfinite(target) || target < 0 || !std::isfinite(duration)) {
+        PyErr_SetString(PyExc_ValueError, "Fade target must be finite and nonnegative and duration must be finite.");
+        return nullptr;
+    }
 
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (ch && !ch->completed) {
         if (duration < 0.001f) duration = 0.001f;
+        updatePCMFade(ch);
         ch->fadeStart = ch->volume;
         ch->fadeTarget = target;
         ch->fadeDuration = (double)duration;
         ch->fadeElapsed = 0.0;
+        ch->fadeStartTime = CACurrentMediaTime();
         ch->fadeActive = YES;
+        // Pending plays transfer the full envelope to the decoded voice.
+        if (!channelReady(ch)) Py_RETURN_NONE;
+        if (ch->mixed) schedulePCMFade(ch);
         ensureFadeTimer();
     }
     Py_RETURN_NONE;
@@ -1720,6 +1945,7 @@ static PyObject *audio_set_master_volume(PyObject *self, PyObject *args) {
 
     std::lock_guard<std::mutex> lock(gMutex);
     gMasterVolume = vol;
+    for (auto &source : gPCMSources) source.pool->master = vol;
     for (auto &pair : gChannels) {
         if (!pair.second.completed && pair.second.player)
             pair.second.player.volume = pair.second.volume * gMasterVolume;
@@ -1769,7 +1995,7 @@ static PyObject *audio_stop_all(PyObject *self, PyObject *args) {
         }
     }
     gChannels.clear();
-    clearIdleVoices();
+    trimPCMSources(true);
     for (auto &pair : gOutputs) closeOutput(pair.second);
     gOutputs.clear();
     Py_RETURN_NONE;
@@ -1930,9 +2156,13 @@ static PyObject *audio_channel_seek(PyObject *self, PyObject *args) {
         ch->pausedPosition = ch->positionOffset;
         Py_RETURN_NONE;
     }
-    if (!ch->player) Py_RETURN_NONE;
+    if (!ch->player && !ch->mixed) Py_RETURN_NONE;
 
     @try {
+        if (ch->mixed) {
+            rescheduleFromPosition(ch, time);
+            Py_RETURN_NONE;
+        }
         [ch->player stop];
         ch->generation++;
         if (!rescheduleFromPosition(ch, time)) {
@@ -1956,6 +2186,12 @@ static PyObject *audio_channel_seek(PyObject *self, PyObject *args) {
 
 // ── Per-channel effects ──
 
+// Preset changes create a replacement unit on the control thread. Knobs
+// on an installed unit are published together for the next render call.
+static PCMProcessor *liveProcessor(ChannelRecord *ch) {
+    return ch->mixed ? ch->mixed->processing.get() : nullptr;
+}
+
 static PyObject *audio_channel_reverb(PyObject *self, PyObject *args, PyObject *kwargs) {
     (void)self;
     long long h = 0;
@@ -1965,14 +2201,27 @@ static PyObject *audio_channel_reverb(PyObject *self, PyObject *args, PyObject *
     static char *kwlist[] = {s_h, s_m, s_p, nullptr};
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "L|fi", kwlist, &h, &mix, &preset))
         return nullptr;
+    if (!std::isfinite(mix)) {
+        PyErr_SetString(PyExc_ValueError, "Reverb mix must be finite.");
+        return nullptr;
+    }
 
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (!ch || ch->completed) Py_RETURN_NONE;
-    BOOL needsRebuild = (ch->chReverb == nil);
+    auto *processor = liveProcessor(ch);
+    if (processor && ch->chReverb && ch->reverbPreset == preset &&
+        processor->target.effects[PCMProcessor::reverb].enabled) {
+        PCMParameters params;
+        params.add(kReverb2Param_DryWetMix, mix);
+        processor->setEffect(PCMProcessor::reverb, params);
+        Py_RETURN_NONE;
+    }
+    BOOL needsRebuild = !ch->chReverb || processor;
+    ch->reverbPreset = preset;
     if (needsRebuild) ch->chReverb = [[AVAudioUnitReverb alloc] init];
-    ch->chReverb.wetDryMix = mix;
     [ch->chReverb loadFactoryPreset:(AVAudioUnitReverbPreset)preset];
+    ch->chReverb.wetDryMix = mix;
     ch->chReverb.bypass = NO;
     if (needsRebuild && !rebuildChannelChain(ch)) return nullptr;
     Py_RETURN_NONE;
@@ -1985,7 +2234,8 @@ static PyObject *audio_channel_reverb_off(PyObject *self, PyObject *args) {
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (!ch || !ch->chReverb) Py_RETURN_NONE;
-    ch->chReverb.bypass = YES;
+    if (auto *processor = liveProcessor(ch)) processor->setEffect(PCMProcessor::reverb, {}, false);
+    else ch->chReverb.bypass = YES;
     Py_RETURN_NONE;
 }
 
@@ -1998,10 +2248,25 @@ static PyObject *audio_channel_delay(PyObject *self, PyObject *args, PyObject *k
     static char *kwlist[] = {s_h, s_t, s_fb, s_m, nullptr};
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "L|fff", kwlist, &h, &time, &feedback, &mix))
         return nullptr;
+    if (!std::isfinite(time) || !std::isfinite(feedback) || !std::isfinite(mix)) {
+        PyErr_SetString(PyExc_ValueError, "Delay parameters must be finite.");
+        return nullptr;
+    }
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (!ch || ch->completed) Py_RETURN_NONE;
-    BOOL needsRebuild = (ch->chDelay == nil);
+    auto *processor = liveProcessor(ch);
+    // Disabled delay and reverb units stop rendering. Start with empty
+    // history on re-enable, without resetting a unit on the audio thread.
+    BOOL needsRebuild = !ch->chDelay || (processor && !processor->target.effects[PCMProcessor::delay].enabled);
+    if (processor && !needsRebuild) {
+        PCMParameters params;
+        params.add(kDelayParam_DelayTime, time);
+        params.add(kDelayParam_Feedback, feedback);
+        params.add(kDelayParam_WetDryMix, mix);
+        processor->setEffect(PCMProcessor::delay, params);
+        Py_RETURN_NONE;
+    }
     if (needsRebuild) ch->chDelay = [[AVAudioUnitDelay alloc] init];
     ch->chDelay.delayTime = time;
     ch->chDelay.feedback = feedback;
@@ -2018,7 +2283,8 @@ static PyObject *audio_channel_delay_off(PyObject *self, PyObject *args) {
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (!ch || !ch->chDelay) Py_RETURN_NONE;
-    ch->chDelay.bypass = YES;
+    if (auto *processor = liveProcessor(ch)) processor->setEffect(PCMProcessor::delay, {}, false);
+    else ch->chDelay.bypass = YES;
     Py_RETURN_NONE;
 }
 
@@ -2031,10 +2297,22 @@ static PyObject *audio_channel_distortion(PyObject *self, PyObject *args, PyObje
     static char *kwlist[] = {s_h, s_p, s_m, nullptr};
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "L|if", kwlist, &h, &preset, &mix))
         return nullptr;
+    if (!std::isfinite(mix)) {
+        PyErr_SetString(PyExc_ValueError, "Distortion mix must be finite.");
+        return nullptr;
+    }
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (!ch || ch->completed) Py_RETURN_NONE;
-    BOOL needsRebuild = (ch->chDistortion == nil);
+    auto *processor = liveProcessor(ch);
+    if (processor && ch->chDistortion && ch->distortionPreset == preset) {
+        PCMParameters params;
+        params.add(kDistortionParam_FinalMix, mix);
+        processor->setEffect(PCMProcessor::distortion, params);
+        Py_RETURN_NONE;
+    }
+    BOOL needsRebuild = !ch->chDistortion || processor;
+    ch->distortionPreset = preset;
     if (needsRebuild) ch->chDistortion = [[AVAudioUnitDistortion alloc] init];
     [ch->chDistortion loadFactoryPreset:(AVAudioUnitDistortionPreset)preset];
     ch->chDistortion.wetDryMix = mix;
@@ -2050,7 +2328,8 @@ static PyObject *audio_channel_distortion_off(PyObject *self, PyObject *args) {
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (!ch || !ch->chDistortion) Py_RETURN_NONE;
-    ch->chDistortion.bypass = YES;
+    if (auto *processor = liveProcessor(ch)) processor->setEffect(PCMProcessor::distortion, {}, false);
+    else ch->chDistortion.bypass = YES;
     Py_RETURN_NONE;
 }
 
@@ -2063,10 +2342,22 @@ static PyObject *audio_channel_eq(PyObject *self, PyObject *args, PyObject *kwar
     static char *kwlist[] = {s_h, s_l, s_m, s_hi, nullptr};
     if (!PyArg_ParseTupleAndKeywords(args, kwargs, "L|fff", kwlist, &h, &low, &mid, &high))
         return nullptr;
+    if (!std::isfinite(low) || !std::isfinite(mid) || !std::isfinite(high)) {
+        PyErr_SetString(PyExc_ValueError, "EQ gains must be finite.");
+        return nullptr;
+    }
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (!ch || ch->completed) Py_RETURN_NONE;
     BOOL needsRebuild = (ch->chEQ == nil);
+    if (auto *processor = liveProcessor(ch); processor && !needsRebuild) {
+        PCMParameters params;
+        params.add(kAUNBandEQParam_Gain, low);
+        params.add(kAUNBandEQParam_Gain + 1, mid);
+        params.add(kAUNBandEQParam_Gain + 2, high);
+        processor->setEffect(PCMProcessor::eq, params);
+        Py_RETURN_NONE;
+    }
     if (needsRebuild) {
         ch->chEQ = [[AVAudioUnitEQ alloc] initWithNumberOfBands:3];
         ch->chEQ.bands[0].filterType = AVAudioUnitEQFilterTypeParametric;
@@ -2091,7 +2382,8 @@ static PyObject *audio_channel_eq_off(PyObject *self, PyObject *args) {
     std::lock_guard<std::mutex> lock(gMutex);
     ChannelRecord *ch = channelRecord(h);
     if (!ch || !ch->chEQ) Py_RETURN_NONE;
-    ch->chEQ.bypass = YES;
+    if (auto *processor = liveProcessor(ch)) processor->setEffect(PCMProcessor::eq, {}, false);
+    else ch->chEQ.bypass = YES;
     Py_RETURN_NONE;
 }
 
@@ -2416,7 +2708,8 @@ static PyObject *audio_channel_info(PyObject *self, PyObject *args) {
     if (!ch) Py_RETURN_NONE;
     if (raiseAudioError(ch->error)) return nullptr;
 
-    BOOL playing = ch->completed ? NO : (ch->player ? ch->player.isPlaying : NO);
+    updatePCMFade(ch);
+    BOOL playing = ch->mixed ? ch->mixed->playing.load() : ch->player.isPlaying;
     return Py_BuildValue("{s:f,s:f,s:f,s:f,s:N,s:N,s:N}",
                          "volume", ch->volume,
                          "pan", ch->pan,
@@ -2438,7 +2731,7 @@ static PyObject *audio_channel_playing(PyObject *self, PyObject *args) {
     ChannelRecord *ch = channelRecord(h);
     if (ch && raiseAudioError(ch->error)) return nullptr;
     if (!ch || ch->completed) Py_RETURN_FALSE;
-    return PyBool_FromLong(ch->player ? ch->player.isPlaying : NO);
+    return PyBool_FromLong(ch->mixed ? ch->mixed->playing.load() : ch->player.isPlaying);
 }
 
 #include "AudioIO.h"
@@ -2485,7 +2778,7 @@ static PyObject *audio_close(PyObject *self, PyObject *args) {
             disconnectChannel(&pair.second);
         }
         gChannels.clear();
-        clearIdleVoices();
+        trimPCMSources(true);
         gVoicesCreated = gVoicesReused = 0;
         gSounds.clear();
 
@@ -2600,7 +2893,6 @@ static void setupNotifications(void) {
         dispatch_async(queue, ^{
             std::lock_guard<std::mutex> lock(gMutex);
             if (gAudioEpoch != epoch || !gEngine) return;
-            clearIdleVoices();
             if (!gInterrupted && (!gStoppedAfterCapture || playbackNeedsEngine())) {
                 NSString *error = restartAudioEngine();
                 if (error) pushAudioEvent(AudioEventKind::EngineError, 0, "", error);
@@ -2617,21 +2909,34 @@ static void setupNotifications(void) {
 
 static PyObject *audio_voice_cache_info(PyObject *, PyObject *) {
     std::lock_guard<std::mutex> lock(gMutex);
-    Py_ssize_t resampling = 0, stretching = 0;
+    Py_ssize_t resampling = 0, stretching = 0, processed = 0;
     for (const auto &pair : gChannels) {
         const ChannelRecord &channel = pair.second;
         if (channel.completed) continue;
-        if (channel.varispeed && !channel.varispeed.bypass) ++resampling;
-        if (channel.timePitch && !channel.timePitch.bypass) ++stretching;
+        if (channel.mixed && channel.mixed->processing) {
+            ++processed;
+            auto mode = channel.mixed->processing->target.time->mode;
+            resampling += mode == PCMTimeStage::Mode::resample;
+            stretching += mode == PCMTimeStage::Mode::stretch;
+        } else if (channel.player) {
+            if (channel.varispeed && !channel.varispeed.bypass) ++resampling;
+            if (channel.timePitch && !channel.timePitch.bypass) ++stretching;
+        }
     }
-    return Py_BuildValue("{s:n,s:n,s:K,s:K,s:n,s:n}",
-                        "idle", (Py_ssize_t)gIdleVoices.size(), "capacity", (Py_ssize_t)kMaxIdleVoices,
+    Py_ssize_t active = 0, idle = 0;
+    for (const auto &source : gPCMSources) {
+        active += source.pool->active.size();
+        idle += source.pool->idle.size();
+    }
+    return Py_BuildValue("{s:n,s:n,s:K,s:K,s:n,s:n,s:n,s:n,s:n,s:n}",
+                        "idle", idle, "capacity", active + idle, "processed", processed,
                         "created", gVoicesCreated, "reused", gVoicesReused,
-                        "resampling", resampling, "stretching", stretching);
+                        "resampling", resampling, "stretching", stretching,
+                        "pcm_sources", (Py_ssize_t)gPCMSources.size(), "pcm_active", active, "pcm_idle", idle);
 }
 
 static PyMethodDef audioMethods[] = {
-    {"_voice_cache_info", audio_voice_cache_info, METH_NOARGS, "Internal idle playback-node cache counters."},
+    {"_voice_cache_info", audio_voice_cache_info, METH_NOARGS, "Internal PCM voice and processing counters."},
     {"channel_status", audio_channel_status, METH_VARARGS, "Channel lifecycle state and optional error."},
     {"get_events", audio_get_events, METH_VARARGS, "Consume bounded native audio events without waiting."},
     {"get_device_info", audio_get_device_info, METH_NOARGS, "Query routes, latency and permission without activating audio."},

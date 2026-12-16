@@ -17,6 +17,25 @@ available through Python `help()`. Platform and lifetime details are in
   volume/pan, playback rate and independent semitone shifting, effects and fades.
   `state`, `error`, `finished` and `wait(timeout=...)` distinguish natural
   completion, explicit stop, pause and failure.
+- For interactive sounds, load the source ahead of time and call `sound.play()`
+  for each trigger. Decoded mono and stereo sounds share a mixer. Fades
+  start when the source can play, advance with the rendered samples and
+  pause with the channel. Both `sound.play(...)` and `audio.play(...)`
+  attach processing automatically
+  when you change speed, shift pitch or add a channel effect. During
+  playback, the sound continues while the first processor is prepared and
+  blends into its output. The renderer takes the latest PCM channel settings
+  at the beginning of each block. Several updates to a control before that
+  boundary collapse to the last value. A new processor or preset can take
+  time to prepare. Turning a PCM channel's delay or reverb off and back on
+  clears its old echoes. Processing and device output can add audible latency.
+  Natural completion accounts for sample-rate conversion and the output
+  latency reported by the system. File streams keep their own player and
+  decoding queue.
+- `Channel.pan` accepts values from -1 to 1. Initial playback volume is
+  limited to 0 through 1. Live `Channel.volume` and `Channel.fade()` targets
+  accept finite nonnegative gains, including gains above 1. Leave enough
+  headroom to avoid clipping.
 - `Recorder` supports in-memory recording and direct file recording. PCM stream
   input/output supports bounded capacity, read/write backpressure, and observable
   overflow/underrun counters. Their context managers release microphone and

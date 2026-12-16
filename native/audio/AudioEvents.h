@@ -41,8 +41,8 @@ static const char *channelState(ChannelRecord *ch) {
     if (ch->paused) return "paused";
     if (!channelReady(ch)) return "loading";
     if (gInterrupted || ch->resumePending || !gEngine.isRunning) return "interrupted";
-    // Completion is acknowledged by the generation-checked callback, so a brief
-    // gap before that callback cannot make wait() return prematurely.
+    // Player callbacks and the PCM presentation clock acknowledge completion.
+    // A drained source can still have samples on the way to the device.
     return "playing";
 }
 

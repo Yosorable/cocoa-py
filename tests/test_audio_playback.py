@@ -73,9 +73,8 @@ class AudioPlaybackTests(unittest.TestCase):
 
         self.drive(check)
 
-    def test_short_resampled_sounds_finish_and_reuse_a_running_voice(self):
-        # Natural completion preserves a running player timeline. Repeated low
-        # sample-rate pitch shifts also exercise the iOS resampler under ASan.
+    def test_short_resampled_sounds_finish_and_reuse_one_slot(self):
+        # Alternate shared playback and dedicated pitch processing on one slot.
         sound = audio.tone(440, duration=.04, volume=.005, sample_rate=22050)
         self.addCleanup(sound.close)
         shifts = (0, -4, -4, 4, 0, -12, 12, 0) * 2
@@ -131,6 +130,170 @@ class AudioPlaybackTests(unittest.TestCase):
             return True
 
         self.drive(check)
+
+    def test_automatic_routing_keeps_live_controls(self):
+        sound = audio.tone(330, duration=.6, volume=.005, sample_rate=22050)
+        self.addCleanup(sound.close)
+        before = _audio._voice_cache_info()
+        initial = sound.play(loop=True, rate=2, semitones=12)
+        self.assertEqual(_audio._voice_cache_info()["processed"], 1)
+        initial.stop()
+        channel = sound.play(loop=True, volume=.4, pan=.3)
+        info = _audio._voice_cache_info()
+        self.assertEqual(info["processed"], 0)
+        self.assertEqual(info["pcm_active"], 1)
+        self.assertEqual(info["created"] - before["created"], 1)
+        self.assertEqual(info["reused"] - before["reused"], 1)
+        channel.pause()
+        channel.seek(.12)
+        channel.semitones = -12
+        self.assertTrue(channel.paused)
+        self.assertAlmostEqual(channel.position, .12, delta=.001)
+        self.assertEqual(_audio._voice_cache_info()["stretching"], 1)
+        channel.rate = .5
+        self.assertEqual(_audio._voice_cache_info()["resampling"], 1)
+        channel.resume()
+
+        def check():
+            self.assertTrue(channel.playing)
+            self.assertAlmostEqual(channel.volume, .4)
+            self.assertAlmostEqual(channel.pan, .3)
+            if channel.position < .17:
+                return False
+            channel.stop()
+            return True
+
+        self.drive(check)
+
+    def test_live_gain_and_pan_validation(self):
+        sound = audio.tone(330, duration=.25, volume=.001)
+        self.addCleanup(sound.close)
+        channel = sound.play(loop=True)
+        for value in (-1, 0, 1):
+            channel.pan = value
+            self.assertEqual(channel.pan, value)
+        for value in (2, -2, math.inf, math.nan):
+            with self.assertRaises(ValueError):
+                channel.pan = value
+            self.assertEqual(channel.pan, 1)
+        for value in (-1, math.inf, math.nan):
+            with self.assertRaises(ValueError):
+                channel.volume = value
+            with self.assertRaises(ValueError):
+                channel.fade(value, .025)
+        channel.volume = 2
+        self.assertEqual(channel.volume, 2)
+        channel.fade(1.5, .025)
+        self.assertTrue(channel.playing)
+        channel.stop()
+
+    def test_burst_pools_follow_demand_and_release_idle_resources(self):
+        sound = audio.tone(440, duration=.1, volume=.001, sample_rate=22050)
+        other = audio.tone(220, duration=.1, volume=.001, sample_rate=48000)
+        self.addCleanup(sound.close)
+        self.addCleanup(other.close)
+        held = sound.play(loop=True, semitones=3)
+        voices = [sound.play(loop=True) for _ in range(80)]
+        voices.append(other.play(loop=True))
+        info = _audio._voice_cache_info()
+        self.assertEqual(info["pcm_sources"], 2)
+        self.assertEqual(info["pcm_active"], len(voices) + 1)
+        self.assertEqual(info["processed"], 1)
+        for voice in voices:
+            voice.fade_out(.025)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            info = _audio._voice_cache_info()
+            if info["pcm_sources"] == 1 and info["pcm_idle"] == 0:
+                break
+            time.sleep(.02)
+        self.assertEqual(info["pcm_sources"], 1)
+        self.assertEqual(info["pcm_active"], 1)
+        self.assertEqual(info["pcm_idle"], 0)
+        self.assertTrue(held.playing)
+        self.assertTrue(all(v.state == "stopped" for v in voices))
+        held.stop()
+        audio.stop_all()
+        self.assertEqual(_audio._voice_cache_info()["pcm_sources"], 0)
+
+    def test_live_automation_uses_the_same_timeline_and_releases_processing(self):
+        sound = audio.tone(440, duration=.25, volume=.002, sample_rate=48000)
+        self.addCleanup(sound.close)
+        channel = sound.play(loop=True, rate=1, semitones=0)
+        self.assertEqual(_audio._voice_cache_info()["processed"], 0)
+        for i in range(24):
+            channel.rate = 1 + (i % 4) * .1
+            channel.semitones = (i % 7) - 3
+            if i == 8:
+                channel.eq(low=2)
+            if i == 16:
+                channel.reverb(mix=10)
+            time.sleep(.005)
+            self.assertTrue(channel.playing)
+            self.assertLess(channel.position, channel.duration)
+        channel.rate, channel.semitones = 1, 0
+        self.assertEqual(_audio._voice_cache_info()["processed"], 1)
+        channel.stop()
+        plain = sound.play()
+        self.assertEqual(_audio._voice_cache_info()["processed"], 0)
+        self.assertTrue(plain.wait(timeout=2))
+
+    def test_repeated_effect_controls_survive_presets_and_bypass(self):
+        sound = audio.tone(440, duration=.5, volume=.001)
+        self.addCleanup(sound.close)
+        channel = sound.play(loop=True)
+        for i in range(8):
+            channel.reverb(mix=5 + i, preset=audio.REVERB_SMALL_ROOM if i < 4 else audio.REVERB_LARGE_HALL)
+            channel.distortion(mix=10 - i, preset=audio.DISTORTION_DRUMS_BUFFER_BEATS if i < 4 else
+                               audio.DISTORTION_DRUMS_BIT_BRUSH)
+            channel.delay(time=.02, feedback=5, mix=i)
+            channel.eq(mid=-i)
+            time.sleep(.01)
+            if i % 2:
+                channel.eq_off()
+                channel.distortion_off()
+                channel.reverb_off()
+                channel.delay_off()
+        for update in (channel.reverb, channel.distortion, channel.delay):
+            with self.assertRaises(ValueError):
+                update(mix=math.nan)
+        with self.assertRaises(ValueError):
+            channel.eq(mid=math.inf)
+        self.assertTrue(channel.playing)
+        self.assertGreater(channel.position, 0)
+        channel.stop()
+
+    def test_mixed_channel_lifetime_events_and_effect_transition(self):
+        sound = audio.tone(220, duration=.12, volume=.001, sample_rate=24000)
+        self.addCleanup(sound.close)
+        ended = sound.play()
+        self.assertTrue(ended.wait(timeout=2))
+        self.assertTrue(ended.finished)
+        current = sound.play(loop=True)
+        ended.stop()
+        current.pause()
+        current.seek(.08)
+        current.fade_out(.025)
+        time.sleep(.05)
+        self.assertTrue(current.paused)
+        self.assertAlmostEqual(current.position, .08, delta=.001)
+        current.resume()
+        self.assertTrue(current.wait(timeout=2))
+        self.assertEqual(current.state, "stopped")
+        reasons = [e["reason"] for e in audio.get_events() if e["type"] == "playback_ended"]
+        self.assertEqual(reasons, ["finished", "stopped"])
+        effect = sound.play(loop=True)
+        effect.pause()
+        effect.seek(.04)
+        effect.delay(time=.02, feedback=0, mix=5)
+        self.assertEqual(_audio._voice_cache_info()["processed"], 1)
+        self.assertTrue(effect.paused)
+        self.assertAlmostEqual(effect.position, .04, delta=.001)
+        effect.resume()
+        self.assertTrue(effect.playing)
+        effect.stop()
+        audio.stop_all()
+        self.assertEqual(_audio._voice_cache_info()["pcm_sources"], 0)
 
     def test_effect_rebuild_and_shutdown_release_cached_voices(self):
         sound = audio.tone(330, duration=.3, volume=.005)

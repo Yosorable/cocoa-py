@@ -100,17 +100,67 @@ Active one-shot audio playback can outlive an unreferenced Python Channel until
 native playback completes. Offline audio uses its own rendering engine and does
 not require a live audio device.
 
-Completed PCM playback can return its player, varispeed and time-pitch nodes to a bounded
-cache of sixteen idle voices. Reuse requires a matching audio format and no
-per-channel effects. A naturally completed player can keep its empty transport
-running; each new channel records a source-time origin and retains its own
-controls and completion generation. Idle and neutral processing units are
-bypassed. Coupled rate and pitch settings use varispeed resampling; independent
-settings retain time stretching. Both units stay connected so live controls do
-not require rebuilding the graph. Offline rendering uses the same selection.
-Explicit stop still cancels playback, while stop-all, engine close and
-configuration changes detach cached voices. File streams keep their existing
-independent lifecycle.
+### Playback scheduling and voice lifetime
+
+Decoded mono and stereo PCM share one stereo `AVAudioSourceNode` per sample
+rate. Each channel has its own source cursor, gain, pan and fade envelope.
+The node converts the combined signal to the mixer rate. File streams and
+other formats use individual `AVAudioPlayerNode` transports.
+
+A voice starts with direct sample mixing when speed and pitch are neutral.
+A speed change, pitch shift or per-channel effect requires a private
+processing graph. The control thread prepares it at playback or on the
+first live change, and publishes it when ready. The voice keeps its cursor
+across loops, pauses and seeks. Coupled speed and pitch changes use
+varispeed resampling. Independent changes use time stretching. At neutral
+settings the voice feeds PCM directly to any channel effects, so adding
+an EQ alone requires no time-stretching engine.
+
+The audio thread pulls the time units through a cached real-time manual
+rendering block. At handoff it reads ahead from the current frame to
+compensate for their latency and crossfades for five milliseconds. If a
+preroll pull needs a retry, the next callback resumes at the interrupted
+chunk. The public cursor and fade stay at the last rendered sample. A second
+change during that interval continues from the blended signal. The fixed-rate
+channel effects then process this output in order. Each effect has its own
+Audio Unit and render buffers. Replacing a preset blends the outputs of the
+old and new units for up to five milliseconds in the first block that
+produces audio. The old unit continues any fade already in progress.
+Disabling and re-enabling a delay or reverb starts it with empty history.
+Changes to other stages preserve its delay line or reverb tail.
+
+The control thread publishes complete settings for a voice. Four slots
+hold the active settings, the previous settings for the crossfade, the
+writer's copy and an atomic handoff. The render thread accepts the latest
+snapshot once per callback. It never copies or releases ownership of a
+graph. It keeps the last audible effects across retryable pulls and marks
+the old slot for collection once the new settings produce samples. Effect
+parameters are submitted only after the time stage supplies their input.
+The control thread collects these slots on edits and timer ticks, so unused
+time stages can return to the sample-rate pool during long playbacks.
+Channel effects stay with their own playback.
+
+Within a stage the renderer schedules changed Audio Unit parameters at
+frame zero of the next block with `AudioUnitScheduleParameters`, falling
+back to `AudioUnitSetParameter` for immediate updates. It advances the
+source cursor using the same snapshot without keeping an extra block of
+processed audio. Changing the time processing mode or an effect preset
+prepares a replacement stage on the control thread. A seek resets the
+current stage and its filter history. Presets queued across the seek start
+at the new position without blending in audio from the old position.
+
+The callback traverses an atomic list of active voices. A seek changes the
+cursor generation so an earlier block cannot overwrite it. Three envelope
+slots let the control thread publish a new fade while the renderer uses
+the current one. Fades advance with rendered samples and freeze on pause.
+The final source frame is recorded on the group's sample clock. Before
+reporting natural completion, the control thread checks that the clock has
+advanced past the source converter and downstream presentation latency.
+The control thread unlinks stopped voices and releases their buffers once
+all readers have left. A timer delivers completion events and retires idle
+voice slots and idle time stages after two seconds. Empty
+sample-rate groups then leave the graph. Stop-all and engine close clear
+the pools immediately.
 
 ## Hosts and file access
 
