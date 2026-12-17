@@ -1,10 +1,10 @@
 # Running on macOS
 
-Use standard CPython 3.14 or 3.15 with the GIL on macOS 14 or later. Published
-0.1.0a10 wheels target 3.14; use a local source build for 3.15. The native extension
-and Python interpreter must have matching architectures. Apple Silicon is tested;
-universal2/x86_64 source builds require matching Python and NumPy installations
-and have not been validated on Intel hardware.
+The 0.1.0a11 release provides Apple Silicon wheels for standard CPython 3.14
+and 3.15 with the GIL on macOS 14 or later. The native extension and Python
+interpreter must have matching architectures. Universal2 and x86_64 source
+builds require matching Python and NumPy installations and have not been
+validated on Intel hardware.
 
 ## Ordinary Python and the permission launcher
 

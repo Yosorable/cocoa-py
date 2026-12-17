@@ -24,9 +24,9 @@ Rubicon-ObjC is not a dependency.
 
 ## Status and installation
 
-**0.1.0a10** is the latest published alpha release.
+**0.1.0a11** is the latest published alpha release.
 It provides Apple Silicon macOS, arm64 iPhoneOS, and arm64 iOS Simulator wheels on
-[PyPI](https://pypi.org/project/cocoa-py/0.1.0a10/), plus a source distribution.
+[PyPI](https://pypi.org/project/cocoa-py/0.1.0a11/), plus a source distribution.
 The earlier **0.1.0a1** preview contained only Core ML.
 
 The current source targets **macOS 14+**, **iOS 17+**, and standard **CPython 3.14 or 3.15
@@ -34,19 +34,18 @@ with the GIL**. macOS wheels are built with Apple's SDK; iOS hosts install a
 matching device or simulator wheel before packaging their application. Native macOS motion sensors are not
 available and are reported as unsupported.
 
-Published 0.1.0a10 wheels target CPython 3.14. CPython 3.15 support is currently
-available in this checkout through local source builds. Each Python minor
-version uses its own native wheel; these are not `abi3` wheels.
+Choose the wheel matching both your Python minor version and the target platform.
+The 3.14 and 3.15 wheels use separate CPython ABIs.
 
-On an Apple Silicon Mac, install the wheel in a CPython 3.14 environment:
+For example, on an Apple Silicon Mac with CPython 3.15:
 
 ```sh
-python3.14 -m venv .venv
+python3.15 -m venv .venv
 source .venv/bin/activate
-python -m pip install 'cocoa-py[coreml]==0.1.0a10'
+python -m pip install 'cocoa-py[coreml]==0.1.0a11'
 ```
 
-The `coreml` extra installs NumPy for inference. Use `cocoa-py==0.1.0a10` without
+The `coreml` extra installs NumPy for inference. Use `cocoa-py==0.1.0a11` without
 the extra if you do not need NumPy. Installing a matching wheel does not require
 Xcode. Source builds require Apple's development tools and use NumPy headers in
 an isolated build environment.
@@ -102,6 +101,7 @@ and lifecycle integration; see [iOS embedding](https://github.com/Yosorable/coco
 - [Embedding in an iOS application](https://github.com/Yosorable/cocoa-py/blob/main/docs/embedding.md)
 - [Architecture and resource ownership](https://github.com/Yosorable/cocoa-py/blob/main/docs/architecture.md)
 - [Third-party code](https://github.com/Yosorable/cocoa-py/blob/main/docs/third-party.md)
+- [0.1.0a11 CPython 3.15, interactive audio and Scene compute passes](https://github.com/Yosorable/cocoa-py/blob/main/docs/releases/0.1.0a11.md)
 - [0.1.0a10 cached layer transforms and capture fixes](https://github.com/Yosorable/cocoa-py/blob/main/docs/releases/0.1.0a10.md)
 - [0.1.0a9 sprite batching and runtime improvements](https://github.com/Yosorable/cocoa-py/blob/main/docs/releases/0.1.0a9.md)
 - [0.1.0a8 Scene improvements and responsive location queries](https://github.com/Yosorable/cocoa-py/blob/main/docs/releases/0.1.0a8.md)
@@ -137,7 +137,7 @@ To produce an iOS wheel with a CPython 3.15 framework for arm64 devices:
 
 ```sh
 python3.15 tools/build_ios_wheel.py --python-framework /path/to/ios-arm64/Python.framework
-COCOA_PY_IOS_WHEEL=dist/cocoa_py-0.1.0a10-cp315-cp315-ios_17_0_arm64_iphoneos.whl \
+COCOA_PY_IOS_WHEEL=dist/cocoa_py-0.1.0a11-cp315-cp315-ios_17_0_arm64_iphoneos.whl \
   python3.15 -m unittest discover -s tests -p test_ios_wheel.py -v
 ```
 
@@ -146,7 +146,7 @@ For Apple Silicon simulators, supply the simulator framework and target:
 ```sh
 python3.15 tools/build_ios_wheel.py --target iphonesimulator \
   --python-framework /path/to/ios-arm64_x86_64-simulator/Python.framework
-COCOA_PY_IOS_WHEEL=dist/cocoa_py-0.1.0a10-cp315-cp315-ios_17_0_arm64_iphonesimulator.whl \
+COCOA_PY_IOS_WHEEL=dist/cocoa_py-0.1.0a11-cp315-cp315-ios_17_0_arm64_iphonesimulator.whl \
   python3.15 -m unittest discover -s tests -p test_ios_wheel.py -v
 ```
 
@@ -154,7 +154,7 @@ Use Python 3.14 and a matching framework to build cp314 wheels instead. The
 builder rejects mismatched Python versions and keeps build directories separate
 by platform and Python ABI. Both targets compile all seven extensions and the matching scene shader library.
 The build command does not launch Simulator. The iOS wheel excludes the macOS launcher. Published
-versions correspond to Git tags such as `v0.1.0a10`; hosts should pin the release
+versions correspond to Git tags such as `v0.1.0a11`; hosts should pin the release
 version and record the downloaded wheel's SHA-256.
 
 ## License

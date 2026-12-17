@@ -7,9 +7,9 @@ permission descriptions. Pythona uses this same binary integration boundary.
 
 ## Obtain or build the wheel
 
-The 0.1.0a10 iPhoneOS artifact on [PyPI](https://pypi.org/project/cocoa-py/0.1.0a10/) is
-`cocoa_py-0.1.0a10-cp314-cp314-ios_17_0_arm64_iphoneos.whl`.
-It targets iOS 17+, arm64 physical devices and ordinary GIL-enabled CPython 3.14.
+[cocoa-py 0.1.0a11 on PyPI](https://pypi.org/project/cocoa-py/0.1.0a11/)
+provides arm64 iOS 17+ wheels for standard GIL-enabled CPython 3.14 and 3.15.
+Select the Python ABI that matches the interpreter embedded in the host.
 Use the separate `ios_17_0_arm64_iphonesimulator` wheel for Apple Silicon
 simulators. The CPU architecture alone does not make device and simulator
 binaries interchangeable. Download the pinned device release on a Mac:
@@ -18,16 +18,15 @@ binaries interchangeable. Download the pinned device release on a Mac:
 python3.14 -m pip download --index-url https://pypi.org/simple \
   --no-deps --only-binary=:all: --platform ios_17_0_arm64_iphoneos \
   --python-version 3.14 --implementation cp --abi cp314 \
-  --dest wheels cocoa-py==0.1.0a10
+  --dest wheels cocoa-py==0.1.0a11
 ```
 
 Record the wheel's SHA-256 and verify it when restoring the dependency. The
-release source is identified by the `v0.1.0a10` Git tag. Normal host builds can
+release source is identified by the `v0.1.0a11` Git tag. Normal host builds can
 reuse the installed files without contacting PyPI or rebuilding the library.
 
-The current checkout also supports local CPython 3.15 builds. To build from this
-checkout, use CPython 3.14 or 3.15 on a
-Mac with full Xcode, the Metal toolchain and an iPhoneOS Python.framework that
+To build from source, use CPython 3.14 or 3.15 on a Mac with full Xcode,
+the Metal toolchain and an iPhoneOS Python.framework that
 includes headers for the same Python major/minor version. For example, with 3.15:
 
 ```sh
@@ -58,11 +57,11 @@ not select a macOS wheel:
 python3.14 -m pip install --no-deps --no-compile --only-binary=:all: \
   --platform ios_17_0_arm64_iphoneos --python-version 3.14 \
   --implementation cp --abi cp314 --target app_packages \
-  wheels/cocoa_py-0.1.0a10-cp314-cp314-ios_17_0_arm64_iphoneos.whl
+  wheels/cocoa_py-0.1.0a11-cp314-cp314-ios_17_0_arm64_iphoneos.whl
 ```
 
-For a locally built cp315 wheel, change the interpreter, `--python-version`,
-`--abi`, and wheel filename above to 3.15/cp315. For a simulator build, use
+For CPython 3.15, use `python3.15`, `--python-version 3.15`, `--abi cp315`
+and the matching `cp315-cp315` wheel in both commands. For a simulator build, use
 `--platform ios_17_0_arm64_iphonesimulator` and the
 corresponding wheel filename instead. Prepare the host package directory for
 exactly one platform before converting extensions into frameworks.
