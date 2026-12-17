@@ -98,13 +98,7 @@ static PyObject *metal_read_texture_image(PyObject *, PyObject *args, PyObject *
                 error = @"Failed to allocate image readback resources.";
                 return;
             }
-            // Submit this window's queued offscreen draws before the copy.
-            // All commands use the same queue, so the copy observes those draws.
-            if (window->offscreenCB) {
-                rendered = window->offscreenCB;
-                metalCommit(*window, rendered);
-                window->offscreenCB = nil;
-            }
+            rendered = metalSubmitOffscreen(*window);
             [encoder copyFromTexture:record->texture sourceSlice:0 sourceLevel:0
                         sourceOrigin:MTLOriginMake(0, 0, 0)
                           sourceSize:MTLSizeMake(width, height, 1)

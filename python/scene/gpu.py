@@ -429,13 +429,15 @@ class BlitPass:
 
 class ComputePass:
     """Compute command encoder context manager."""
-    __slots__ = ("_wh",)
+    __slots__ = ("_wh", "_window", "_pipeline_writes_texture", "_textures_written")
 
     def __init__(self, window_handle):
-        self._wh = window_handle
+        self._window = window_handle if isinstance(window_handle, Window) else None
+        self._wh = self._window.handle if self._window is not None else window_handle
 
     def __enter__(self):
         _metal.begin_compute(self._wh)
+        self._pipeline_writes_texture = self._textures_written = False
         return self
 
     def __exit__(self, *exc):
@@ -443,10 +445,14 @@ class ComputePass:
         except Exception:
             if not exc or exc[0] is None:
                 raise
+        finally:
+            # A kernel can change pixels without replacing the texture object.
+            if self._textures_written and self._window is not None:
+                self._window._texture_revision += 1
         return False
 
     def set_pipeline(self, p):
-        _metal.set_compute_pipeline(window=self._wh, pipeline=p.handle)
+        self._pipeline_writes_texture = _metal.set_compute_pipeline(window=self._wh, pipeline=p.handle)
 
     def set_buffer(self, buf, index, offset=0):
         _metal.set_compute_buffer(window=self._wh, buffer=buf.handle, index=index, offset=offset)
@@ -459,6 +465,7 @@ class ComputePass:
             window=self._wh,
             grid_x=grid[0], grid_y=grid[1], grid_z=grid[2] if len(grid) > 2 else 1,
             tg_x=threadgroup[0], tg_y=threadgroup[1], tg_z=threadgroup[2] if len(threadgroup) > 2 else 1)
+        self._textures_written |= self._pipeline_writes_texture
 
 # ───────────────────────────────────────────────────────────────────────────
 # Window (for standalone gpu usage without scene graph)
@@ -466,7 +473,7 @@ class ComputePass:
 
 class Window:
     """Metal-backed presentation window."""
-    __slots__ = ("_handle", "background", "_metrics", "_rev")
+    __slots__ = ("_handle", "background", "_metrics", "_rev", "_texture_revision")
 
     def __init__(self, title="GPU", background="#000000",
                  orientation: Orientation | str = Orientation.AUTO):
@@ -474,6 +481,7 @@ class Window:
         self._handle = _metal.create_window(title=title, orientation=orientation)
         self.background = normalize_color(background)
         self._metrics = None; self._rev = 0
+        self._texture_revision = 0
         self.sync()
 
     def sync(self):
@@ -503,7 +511,7 @@ class Window:
         return Frame(self._handle, cc, target_texture, depth=depth, sample_count=sample_count, stencil=stencil)
 
     def compute(self) -> ComputePass:
-        return ComputePass(self._handle)
+        return ComputePass(self)
 
     def blit(self) -> BlitPass:
         return BlitPass(self._handle)

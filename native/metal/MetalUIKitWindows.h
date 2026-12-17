@@ -152,9 +152,7 @@ static PyObject *metal_close_window(PyObject *self, PyObject *args) {
         record.drawable = nil;
         record.targetTexture = nil;
         record.layer = nil;
-        record.window.hidden = YES;
-        record.window.rootViewController = nil;
-        record.window.windowScene = nil;
+        [record.controller closeWindow:record.window];
         record.window = nil;
         record.controller = nil;
 

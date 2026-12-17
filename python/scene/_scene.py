@@ -14,6 +14,7 @@ from ._common import (
 from ._collision import _collider_to_tuple, _SpatialHash
 from ._camera import Camera
 from ._engine import Renderer, Texture, Window, normalize_color
+from .gpu import ComputePass
 from ._node import Node
 
 
@@ -148,6 +149,14 @@ class Scene(Node):
     @fullscreen.setter
     def fullscreen(self, value):
         self._window.fullscreen = value
+
+    def compute(self) -> ComputePass:
+        """Start a compute pass on the scene window between renders.
+
+        Exiting the context waits for the GPU, so buffer reads can follow
+        the with block immediately.
+        """
+        return self._window.compute()
 
     @property
     def keys_down(self):
@@ -486,7 +495,8 @@ class Scene(Node):
         if target_texture is None:
             self._renderer._begin_onscreen_slot()
         root_tf = self._camera_root_transform()
-        metrics_key = (getattr(self._window, '_rev', 0), self._window.size, self._window.scale)
+        metrics_key = (getattr(self._window, '_rev', 0), self._window.size, self._window.scale,
+                       getattr(self._window, '_texture_revision', 0))
         allow_static_skip = (
             target_texture is None
             and self.background == self._render_background

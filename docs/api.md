@@ -75,6 +75,27 @@ actions, hit testing, touch/mouse events and a physics world. `PhysicsBody`
 creates Box2D bodies. `scene.gpu` exposes Metal windows, buffers, textures,
 render/compute pipelines and blit operations for lower-level work.
 
+Use `Scene.compute()` from a running scene to submit work on its existing
+window. For example, given a `gpu.ComputePipeline` and a `gpu.Buffer` created
+in `setup()`, a kernel can write 256 values in four groups of 64 threads.
+
+```python
+with self.compute() as encoder:
+    encoder.set_pipeline(self.pipeline)
+    encoder.set_buffer(self.output, 0)
+    encoder.dispatch((4, 1), (64, 1))
+data = self.output.read()
+```
+
+The first argument to `dispatch` counts threadgroups, and the second gives
+the threads per group. Exiting a compute or blit pass waits for completion.
+Batch related work in one pass to limit the number of waits per frame.
+
+Start a compute pass after leaving the render pass. It sees the latest
+offscreen draws on that window. Dispatching a kernel with a writable texture
+triggers one redraw of an otherwise static scene. Buffer-only work and
+read-only texture access preserve static frame skipping.
+
 `Node.affine_transform` accepts `(a, b, c, d, tx, ty)` or `None`. It maps local
 points to `(a*x + c*y + tx, b*x + d*y + ty)` before the node's scale, rotation
 and position, with the same transform composition as an equivalent parent

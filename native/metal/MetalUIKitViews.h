@@ -42,11 +42,15 @@
 @property (nonatomic, assign) dispatch_semaphore_t vsyncSemaphore;
 @property (nonatomic, assign) UIInterfaceOrientationMask allowedOrientations;
 - (instancetype)initWithTitle:(NSString *)windowTitle;
+- (void)closeWindow:(UIWindow *)window;
 - (void)consumeActionCount:(int *)actionCount closeCount:(int *)closeCount;
 - (void)vsyncFired;
 @end
 
-@implementation CocoaPyMetalViewController
+@implementation CocoaPyMetalViewController {
+    BOOL _appearing;
+    UIWindow *_closingWindow;
+}
 
 - (instancetype)initWithTitle:(NSString *)windowTitle {
     self = [super init];
@@ -60,6 +64,50 @@
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations {
     return _allowedOrientations;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    _appearing = YES;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    _appearing = NO;
+    [self finishWindowClose];
+}
+
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    _appearing = NO;
+    [self finishWindowClose];
+}
+
+- (void)closeWindow:(UIWindow *)window {
+    window.hidden = YES;
+    _closingWindow = window;
+    UIWindowScene *scene = window.windowScene;
+    if (_appearing && scene && scene.activationState != UISceneActivationStateUnattached) {
+        // UIKit can finish appearance even in the background. Keep the hidden
+        // window attached until the transition ends or its scene disconnects.
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(sceneDisconnected:)
+                                                   name:UISceneDidDisconnectNotification object:scene];
+        return;
+    }
+    [self finishWindowClose];
+}
+
+- (void)sceneDisconnected:(NSNotification *)notification {
+    [self finishWindowClose];
+}
+
+- (void)finishWindowClose {
+    UIWindow *window = _closingWindow;
+    if (!window) return;
+    _closingWindow = nil;
+    [NSNotificationCenter.defaultCenter removeObserver:self name:UISceneDidDisconnectNotification object:nil];
+    window.rootViewController = nil;
+    window.windowScene = nil;
 }
 
 - (void)loadView {

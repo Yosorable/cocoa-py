@@ -231,6 +231,7 @@ struct TextureRecord {
 struct ComputePipelineRecord {
     long long handle;
     __strong id<MTLComputePipelineState> pipeline;
+    bool writesTexture;
 };
 
 struct WindowRecord {
@@ -1202,6 +1203,17 @@ static PyObject *metal_write_buffer(PyObject *self, PyObject *args, PyObject *kw
     Py_RETURN_NONE;
 }
 
+// Finish the batch before another pass can consume its textures. The shared
+// command queue preserves submission order without a CPU wait.
+static id<MTLCommandBuffer> metalSubmitOffscreen(WindowRecord &window) {
+    id<MTLCommandBuffer> command = window.offscreenCB;
+    if (command) {
+        metalCommit(window, command);
+        window.offscreenCB = nil;
+    }
+    return command;
+}
+
 static PyObject *metal_begin_frame(PyObject *self, PyObject *args, PyObject *kwargs) {
     (void)self;
     long long windowHandle = 0;
@@ -1283,10 +1295,7 @@ static PyObject *metal_begin_frame(PyObject *self, PyObject *args, PyObject *kwa
             }
             window->commandBuffer = window->offscreenCB;
         } else {
-            if (window->offscreenCB) {
-                metalCommit(*window, window->offscreenCB);
-                window->offscreenCB = nil;
-            }
+            metalSubmitOffscreen(*window);
 #if COCOA_PY_UIKIT
             CGFloat scale = window->window.screen.scale;
 #else
@@ -2033,12 +2042,7 @@ static PyObject *metal_begin_blit(PyObject *self, PyObject *args) {
         if (!metalGPUAllowed(*wr)) { errorMessage = metalSuspendedMessage; return; }
         if (wr->blitActive) { errorMessage = @"A blit pass is already active."; return; }
         if (wr->frameActive) { errorMessage = @"End the render pass before starting a blit pass."; return; }
-        // Offscreen passes are batched until presentation or an explicit transfer.
-        // Submit them first so readback observes the completed rendering.
-        if (wr->offscreenCB) {
-            metalCommit(*wr, wr->offscreenCB);
-            wr->offscreenCB = nil;
-        }
+        metalSubmitOffscreen(*wr);
         wr->blitCommandBuffer = [gCommandQueue commandBuffer];
         wr->blitEncoder = [wr->blitCommandBuffer blitCommandEncoder];
         wr->blitActive = YES;
@@ -2108,12 +2112,29 @@ static PyObject *metal_generate_mipmaps(PyObject *self, PyObject *args, PyObject
     Py_RETURN_NONE;
 }
 
+// The previous frame's completion handler also locks gStateMutex. Wait on
+// the retained command after leaving the main-thread block and its lock.
+static PyObject *metalWaitForPass(id<MTLCommandBuffer> command, NSString *error) {
+    if (error) { metalSetWindowError(error); return nullptr; }
+    Py_BEGIN_ALLOW_THREADS
+    [command waitUntilCompleted];
+    Py_END_ALLOW_THREADS
+    if (PyErr_CheckSignals() < 0) return nullptr;
+    if (command.status != MTLCommandBufferStatusCompleted) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        (command.error.localizedDescription ?: @"Metal pass failed.").UTF8String);
+        return nullptr;
+    }
+    Py_RETURN_NONE;
+}
+
 static PyObject *metal_end_blit(PyObject *self, PyObject *args) {
     (void)self;
     long long windowHandle = 0;
     if (!PyArg_ParseTuple(args, "L", &windowHandle)) return nullptr;
 
     __block NSString *errorMessage = nil;
+    __block id<MTLCommandBuffer> command = nil;
     runOnMainSync(^{
         std::lock_guard<std::mutex> lock(gStateMutex);
         WindowRecord *wr = windowRecord(windowHandle);
@@ -2121,15 +2142,14 @@ static PyObject *metal_end_blit(PyObject *self, PyObject *args) {
         if (!wr->blitActive) { errorMessage = @"No blit pass active."; return; }
         [wr->blitEncoder endEncoding];
         if (metalGPUAllowed(*wr)) {
-            metalCommit(*wr, wr->blitCommandBuffer);
-            [wr->blitCommandBuffer waitUntilCompleted];
+            command = wr->blitCommandBuffer;
+            metalCommit(*wr, command);
         } else errorMessage = metalSuspendedMessage;
         wr->blitEncoder = nil;
         wr->blitCommandBuffer = nil;
         wr->blitActive = NO;
     });
-    if (errorMessage) { metalSetWindowError(errorMessage); return nullptr; }
-    Py_RETURN_NONE;
+    return metalWaitForPass(command, errorMessage);
 }
 
 // ── read_buffer ──
@@ -2226,10 +2246,20 @@ static PyObject *metal_create_compute_pipeline(PyObject *self, PyObject *args, P
     id<MTLFunction> fn = [lib->library newFunctionWithName:[NSString stringWithUTF8String:function]];
     if (!fn) { PyErr_SetString(PyExc_RuntimeError, "Compute function not found in library."); return nullptr; }
     NSError *error = nil;
-    id<MTLComputePipelineState> pipeline = [gDevice newComputePipelineStateWithFunction:fn error:&error];
+    MTLComputePipelineReflection *reflection = nil;
+    id<MTLComputePipelineState> pipeline = [gDevice newComputePipelineStateWithFunction:fn
+        options:MTLPipelineOptionBindingInfo reflection:&reflection error:&error];
     if (!pipeline) { PyErr_SetString(PyExc_RuntimeError, error.localizedDescription.UTF8String); return nullptr; }
+    // Cache the access mode once. Only dispatched kernels can invalidate a static frame.
+    bool writesTexture = !reflection;
+    for (id<MTLBinding> binding in reflection.bindings) {
+        if (binding.type == MTLBindingTypeTexture && binding.access != MTLBindingAccessReadOnly) {
+            writesTexture = true;
+            break;
+        }
+    }
     long long handle = nextHandle();
-    gComputePipelines.emplace(handle, ComputePipelineRecord{handle, pipeline});
+    gComputePipelines.emplace(handle, ComputePipelineRecord{handle, pipeline, writesTexture});
     return PyLong_FromLongLong(handle);
 }
 
@@ -2254,6 +2284,8 @@ static PyObject *metal_begin_compute(PyObject *self, PyObject *args) {
         if (!wr) { errorMessage = @"Invalid window handle."; return; }
         if (!metalGPUAllowed(*wr)) { errorMessage = metalSuspendedMessage; return; }
         if (wr->computeActive) { errorMessage = @"Compute pass already active."; return; }
+        if (wr->frameActive) { errorMessage = @"End the render pass before starting a compute pass."; return; }
+        metalSubmitOffscreen(*wr);
         wr->computeCommandBuffer = [gCommandQueue commandBuffer];
         wr->computeEncoder = [wr->computeCommandBuffer computeCommandEncoder];
         wr->computeActive = YES;
@@ -2274,7 +2306,7 @@ static PyObject *metal_set_compute_pipeline(PyObject *self, PyObject *args, PyOb
     auto it = gComputePipelines.find(pipeHandle);
     if (it == gComputePipelines.end()) { PyErr_SetString(PyExc_KeyError, "Compute pipeline not found."); return nullptr; }
     [wr->computeEncoder setComputePipelineState:it->second.pipeline];
-    Py_RETURN_NONE;
+    return PyBool_FromLong(it->second.writesTexture);
 }
 
 static PyObject *metal_set_compute_buffer(PyObject *self, PyObject *args, PyObject *kwargs) {
@@ -2332,6 +2364,7 @@ static PyObject *metal_end_compute(PyObject *self, PyObject *args) {
     long long handle = 0;
     if (!PyArg_ParseTuple(args, "L", &handle)) return nullptr;
     __block NSString *errorMessage = nil;
+    __block id<MTLCommandBuffer> command = nil;
     runOnMainSync(^{
         std::lock_guard<std::mutex> lock(gStateMutex);
         WindowRecord *wr = windowRecord(handle);
@@ -2339,15 +2372,14 @@ static PyObject *metal_end_compute(PyObject *self, PyObject *args) {
         if (!wr->computeActive) { errorMessage = @"No active compute pass."; return; }
         [wr->computeEncoder endEncoding];
         if (metalGPUAllowed(*wr)) {
-            metalCommit(*wr, wr->computeCommandBuffer);
-            [wr->computeCommandBuffer waitUntilCompleted];
+            command = wr->computeCommandBuffer;
+            metalCommit(*wr, command);
         } else errorMessage = metalSuspendedMessage;
         wr->computeEncoder = nil;
         wr->computeCommandBuffer = nil;
         wr->computeActive = NO;
     });
-    if (errorMessage) { metalSetWindowError(errorMessage); return nullptr; }
-    Py_RETURN_NONE;
+    return metalWaitForPass(command, errorMessage);
 }
 
 // ── vsync ──
